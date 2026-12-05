@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<!--
+================================================================================
+  心臟 MRI 分割輔助系統 — 模組六 輸入頁（新增檢查）
+  左＝影像上傳（.nii / .nii.gz / Info.cfg），右＝病患資料與送出。
+  樣式在 /static/css/theme.css；這一頁只放自己才需要的少量樣式。
+
+  資料流：表單 → validateAll() 驗證 → buildPayload() 打包 JSON →
+          POST /api/v1/cases（meta=JSON 字串 + images=檔案）→ 跳到審閱頁
+================================================================================
+-->
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>新增檢查｜心臟MRI分割輔助診斷系統</title>
+<link rel="stylesheet" href="/static/css/theme.css">
+<style>
+.intake{display:flex;flex-wrap:wrap;gap:0;flex:1 1 auto;align-items:stretch}
+.col{padding:16px;min-width:0}
+.col.left{flex:1 1 380px;max-width:520px;border-right:1px solid var(--line);background:var(--panel)}
+.col.right{flex:2 1 460px;display:flex;flex-direction:column;gap:16px}
+.drop{
+  border:1px dashed var(--control-line);border-radius:var(--radius);
+  padding:28px 16px;text-align:center;cursor:pointer;color:var(--muted);background:var(--bg);
+}
+.drop:hover,.drop.over,.drop:focus-visible{border-color:var(--accent);color:var(--text)}
+.drop .big{color:var(--text);margin-bottom:4px}
+.filelist{display:flex;flex-direction:column;gap:4px;margin-top:10px}
+.fileitem{
+  display:flex;gap:8px;align-items:center;padding:5px 8px;font-size:var(--fs-body-sm);
+  border:1px solid var(--line);border-radius:var(--radius);background:var(--bg);
+}
+.fileitem .nm{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.fileitem .sz{color:var(--muted);font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+.fileitem.bad{border-color:var(--flag)}
+.fileitem.bad .why{color:var(--flag)}
+.fileitem .rm{background:none;border:0;color:var(--muted);cursor:pointer;font-size:var(--fs-brand);line-height:1}
+.fileitem .rm:hover{color:var(--text)}
+
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:12px}
+/* 輸入頁專用的字級與顏色（不動 theme.css 的共用變數）：區塊標題 16 px、白色；「* 為必填」15 px、白色（星號橘色）；
+   欄位標籤 16 px、白色（含左欄「示範影像：…」那一行與「既往病史（選填）」摺疊標題）。 */
+.intake .sec-title{font-size:16px;color:#fff}
+.intake .sec-aside{font-size:15px;color:#fff}
+.demo-label{font-size:16px;color:#fff}
+.field label{display:block;color:#fff;font-size:16px;margin-bottom:3px}
+.field label .unit{color:var(--muted)}
+.field .req{color:var(--flag);margin-left:2px}
+.field input,.field select,.field textarea{
+  width:100%;min-height:var(--touch);background:var(--control);color:var(--text);
+  border:1px solid var(--control-line);border-radius:var(--radius);
+  padding:6px 8px;font:inherit;
+}
+.field input::placeholder,.field textarea::placeholder{color:#5d6f93}
+.field input:focus,.field select:focus,.field textarea:focus{outline:2px solid var(--accent);outline-offset:0}
+.field textarea{min-height:56px;resize:vertical}
+.field .src{font-size:var(--fs-small);color:var(--muted);min-height:16px;margin-top:2px}
+.field .src.demo{color:var(--notice)}
+.field .err-msg{display:none;font-size:var(--fs-small);color:var(--flag);margin-top:2px}
+.field.invalid input,.field.invalid select{border-color:var(--flag)}
+.field.invalid .err-msg{display:block}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{
+  padding:3px 10px;border:1px solid var(--control-line);border-radius:var(--radius);
+  cursor:pointer;color:var(--muted);user-select:none;
+}
+.chip.on{background:var(--accent-fill);border-color:var(--accent);color:#fff}
+.calc{font-size:var(--fs-body-sm);color:var(--muted);margin-bottom:12px}
+.calc b{color:var(--text);font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+details.fold > summary{cursor:pointer;color:#fff;font-size:16px}
+details.fold[open] > summary{margin-bottom:8px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.status{display:none;padding:8px 10px;border:1px solid var(--control-line);border-radius:var(--radius);font-size:var(--fs-table)}
+.status.show{display:block}
+.status.err{border-color:var(--flag);color:var(--flag)}
+.status.ok{border-color:var(--accent);color:var(--accent)}
+footer{padding:10px 16px;font-size:var(--fs-small);color:#fff;border-top:1px solid var(--line)}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#5aa9ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>
+    <span>心臟MRI分割輔助診斷系統</span>
+  </div>
+  <nav class="topnav" aria-label="主要流程">
+    <a href="/" aria-current="page">新增檢查</a>
+    <!-- 送出成功後才會有病例可以審閱；之前不放連結 -->
+    <a id="navReview" style="display:none">審閱</a>
+  </nav>
+  <div class="spacer"></div>
+  <span class="case-id" id="caseTag"></span>
+  <span class="research-tag">僅供研究使用 · 非臨床診斷</span>
+</header>
+
+<main class="intake">
+
+  <!-- ============ 左：影像上傳 ============ -->
+  <section class="col left" aria-labelledby="hUpload">
+    <div class="sec">
+      <h1 class="sec-title" id="hUpload" style="margin:0">影像上傳</h1>
+      <div class="drop" id="drop" tabindex="0" role="button"
+           aria-label="選擇檔案：.nii、.nii.gz 與 Info.cfg">
+        <div class="big">點擊選擇檔案，或把檔案拖曳到這裡</div>
+        <div class="small" style="margin:0">.nii、.nii.gz、Info.cfg　全部檔案合計上限 200 MB</div>
+      </div>
+      <input type="file" id="fileInput" accept=".nii,.gz,.cfg" multiple hidden>
+      <div class="filelist" id="filelist"></div>
+      <p class="small">
+        <!-- 說明依程式實際行為（integration._frame_images、run_unet；module3_metrics.find_case_inputs）：
+             有預測遮罩時 find_case_inputs 一律優先用預測，所以 _gt 只用來算 Dice。U-Net 中途失敗、只留下一幀預測時會變成
+             「無法計算」，所以這裡只寫「沒有權重時改用 _gt」，不寫「分割失敗時也會改用」。 -->
+        有 U-Net 權重時，系統會自動分割檔名為 <span class="mono">*_frameNN.nii(.gz)</span> 的 ED／ES 影像，指標用分割結果；
+        同時上傳的醫師標註遮罩（檔名含 _gt）只用來計算 Dice 對照。沒有 U-Net 權重時，改用上傳的 _gt 遮罩計算；
+        兩者都沒有時，指標顯示「無法計算」。
+        一併上傳 Info.cfg 可自動帶入身高、體重與 ED／ES 幀號。
+      </p>
+    </div>
+  </section>
+
+  <!-- ============ 右：病患資料 ============ -->
+  <section class="col right" aria-labelledby="hPatient">
+    <form id="form" novalidate class="sec" style="gap:0">
+      <div class="sec-head" style="margin-bottom:10px">
+        <h1 class="sec-title" id="hPatient" style="margin:0">病患基本與生理資料</h1>
+        <span class="sec-aside"><span class="flag">*</span> 為必填</span>
+      </div>
+
+      <!-- 姓名、出生日期必填（年齡由系統計算）。
+           姓名、出生日期只寫進報告與審閱頁，不交給模組五（身分資料不進大型語言模型）。 -->
+      <div class="row">
+        <div class="field" data-field="id">
+          <label for="f_id">病歷號 / 去識別編號<span class="req">*</span></label>
+          <input id="f_id" type="text" name="id" placeholder="去識別編號" autocomplete="off">
+          <div class="err-msg"></div>
+        </div>
+        <div class="field" data-field="name">
+          <label for="f_name">姓名<span class="req">*</span></label>
+          <input id="f_name" type="text" name="name" maxlength="50" autocomplete="off" placeholder="姓名">
+          <div class="err-msg"></div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="field" data-field="sex">
+          <label for="f_sex">生理性別<span class="req">*</span></label>
+          <!-- 預設顯示「請選擇」，但下拉清單裡只有男、女（disabled＋hidden）；沒選照樣擋下 -->
+          <select id="f_sex" name="sex">
+            <option value="" disabled selected hidden>請選擇</option>
+            <option value="男">男</option>
+            <option value="女">女</option>
+          </select>
+          <div class="err-msg"></div>
+        </div>
+        <div class="field" data-field="birthdate">
+          <label for="f_birthdate">出生日期<span class="req">*</span></label>
+          <input id="f_birthdate" type="date" name="birthdate">
+          <!-- 輸入框 → 年齡（出生日期還沒填或不合法時隱藏）→ 限制說明 -->
+          <div class="src" id="ageCalc" hidden></div>
+          <div class="src">本系統限制為成年人（18歲含以上）使用。</div>
+          <div class="err-msg"></div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="field" data-field="height">
+          <label for="f_height">身高</label>
+          <input id="f_height" type="number" name="height" min="50" max="250" step="0.1" placeholder="cm">
+          <div class="err-msg"></div>
+        </div>
+        <div class="field" data-field="weight">
+          <label for="f_weight">體重</label>
+          <input id="f_weight" type="number" name="weight" min="10" max="300" step="0.1" placeholder="kg">
+          <div class="err-msg"></div>
+        </div>
+      </div>
+      <!-- 身高體重的來源顯示在整列下方一行（見 renderSrc()） -->
+      <p class="small" id="srcHW" style="margin:-4px 0 8px" hidden></p>
+      <div class="calc">體表面積 BSA（Mosteller 公式自動計算）：<b id="bsaVal">—</b></div>
+
+      <div class="row">
+        <div class="field" data-field="bp">
+          <label for="f_bp">血壓<span class="req">*</span></label>
+          <input id="f_bp" type="text" name="bp" placeholder="收縮/舒張 mmHg" autocomplete="off">
+          <div class="err-msg"></div>
+        </div>
+        <div class="field" data-field="hr">
+          <label for="f_hr">心率<span class="req">*</span></label>
+          <input id="f_hr" type="number" name="hr" min="20" max="250" placeholder="bpm">
+          <div class="err-msg"></div>
+        </div>
+      </div>
+      <p class="small" style="margin-bottom:12px">心率用於計算心輸出量（CO）與心臟指數（CI）。</p>
+
+      <!-- 檢查適應症：SCMR 2022 I.D.4，選填。
+           沒有檢查日期欄位：後端把按下送出的那一天當作檢查日期（app.py 的 _default_exam_date()），只寫進報告，不交給模組五。 -->
+      <div class="row">
+        <div class="field" data-field="indication">
+          <label for="f_indication">檢查適應症（選填）</label>
+          <input id="f_indication" type="text" name="indication" maxlength="100" autocomplete="off"
+                 placeholder="例如：胸痛評估、疑似心肌病變；請勿填姓名或病歷號">
+          <div class="err-msg"></div>
+        </div>
+      </div>
+
+      <details class="fold" style="margin-bottom:12px">
+        <summary>既往病史（選填）</summary>
+        <div class="field">
+          <div class="chips" id="historyChips"></div>
+        </div>
+        <div class="field" data-field="history_other" style="margin-top:8px">
+          <label for="f_hist">其他病史 / 補充說明</label>
+          <textarea id="f_hist" name="history_other" placeholder="選填" aria-describedby="historyHelp historyError"></textarea>
+          <p class="small" id="historyHelp">既往病史最多 300 字，包含勾選項目與補充說明。請勿填寫姓名或病歷號。</p>
+          <div class="err-msg" id="historyError"></div>
+        </div>
+      </details>
+
+      <!-- 暫時隱藏（模組一尚未實作）：元素保留，buildPayload() 仍讀得到值，送出的 JSON 結構不變 -->
+      <div class="field" hidden>
+        <label>心動週期時相（ED / ES）判定方式</label>
+        <select name="phase_source">
+          <option value="dataset">由資料集標註（ACDC Info.cfg）</option>
+          <option value="manual">由醫師手動指定影格編號</option>
+          <option value="auto">由系統自動偵測</option>
+        </select>
+      </div>
+      <!-- 暫時隱藏（現階段只用公開去識別化資料集）：維持 checked，送出的 JSON 仍為 deidentified: true -->
+      <div hidden><input type="checkbox" id="deid" checked></div>
+    </form>
+
+    <div class="sec">
+      <div class="actions">
+        <button type="button" class="btn primary" id="btnSubmit">送出並開始分析</button>
+        <button type="button" class="btn" id="btnReset">清空</button>
+        <span style="flex:1 1 auto"></span>
+        <button type="button" class="btn" id="btnDemo" title="從 ACDC 資料集隨機抽一位病患，只載入影像（病歷號、姓名、性別、出生日期請自行填寫）">載入隨機示範影像</button>
+      </div>
+      <p class="small">示範影像為ACDC資料集中，隨機抽一位病患的 ED、ES 影像與 Info.cfg。</p>
+      <div class="status" id="status" role="status"></div>
+    </div>
+  </section>
+</main>
+
+<footer>本系統僅供學術研究與教學展示，非醫療器材，不得用於臨床診斷或治療決策。</footer>
+
+<script>
+/* ====================== §1 設定與常數 ====================== */
+
+const HISTORY_OPTIONS = ["高血壓","糖尿病","高血脂","冠心病","心肌梗塞病史",
+                         "心律不整","慢性腎病","吸菸","家族心臟病史"];
+
+/* 欄位驗證規則（必須與後端 app.py 的 VALIDATORS / validate_patient 一致）
+   病歷號、姓名、出生日期、性別、血壓、心率必填。檢查日期由後端在送出時填入當天。 */
+const RULES = {
+  id:      { required:true,  type:"text",    msg:"病歷號為必填" },
+  /* 與 app.py 的 _check_name 一致（去頭尾空白後 1–50 字；只有空白算沒填） */
+  name:    { required:true,  type:"text",    maxLen:50, msg:"姓名需為 1–50 字", reqMsg:"姓名為必填" },
+  sex:     { required:true,  type:"text",    msg:"請選擇生理性別" },
+  /* 本系統限 18 歲以上成人使用，未滿 18 歲不產生報告。
+     年齡由出生日期計算（與 app.py 的 _check_birthdate 一致）。
+     後端把送出當天當作檢查日期，所以這裡一律算到今天。 */
+  birthdate: { required:true, type:"date", msg:"出生日期格式需為 YYYY-MM-DD，且不可晚於今天", reqMsg:"出生日期為必填",
+               minAge:18, maxAge:120, maxMsg:"依出生日期計算的年齡需為 18–120 歲",
+               minMsg:"本系統限 18 歲以上成人使用（依民法第 12 條成年年齡），未滿 18 歲不產生報告。" },
+  height:  { required:false, type:"float",   min:50,  max:250, msg:"身高需介於 50–250 cm" },
+  weight:  { required:false, type:"float",   min:10,  max:300, msg:"體重需介於 10–300 kg" },
+  /* 心率、血壓必填，與後端 app.py 的 VALIDATORS／validate_patient() 一致 */
+  bp:      { required:true,  type:"pattern", re:/^\d{2,3}\/\d{2,3}$/, msg:"血壓格式需為「收縮/舒張」，例如 138/85",
+             reqMsg:"血壓為必填，格式為「收縮/舒張」，例如 138/85" },
+  hr:      { required:true,  type:"int",     min:20,  max:250, msg:"心率需為 20–250 bpm", reqMsg:"心率為必填（20–250 bpm）" },
+  /* 與 app.py 的 _check_indication 一致 */
+  indication: { required:false, type:"text", maxLen:100, msg:"檢查適應症需為 1–100 字的文字" },
+  history_other: { required:false, type:"history", maxLen:300, msg:"既往病史最多 300 字，包含勾選項目與補充說明" },
+};
+/* 今天的日期（本機時區，YYYY-MM-DD）：出生日期不可晚於今天、年齡算到今天 */
+function todayStr(){
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+/* YYYY-MM-DD、真實存在的日期（擋掉 2026-02-30）、不晚於今天 */
+function dateOk(v){
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const [y, mo, da] = v.split("-").map(Number);
+  const dt = new Date(y, mo - 1, da);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== da) return false;
+  return v <= todayStr();                                   // 同格式的字串可以直接比大小
+}
+/* 算到 ref 那天「滿幾歲」（生日還沒到要減 1），與 app.py 的 _calc_age 一致 */
+function calcAge(bd, ref){
+  const [by, bm, bdd] = bd.split("-").map(Number), [ry, rm, rd] = ref.split("-").map(Number);
+  return ry - by - ((rm < bm || (rm === bm && rd < bdd)) ? 1 : 0);
+}
+
+const MAX_BYTES = 200 * 1024 * 1024;
+
+const state = {
+  files: [],        // {name,size,raw,ok,reason}
+  history: [],
+  errors: {},
+  /* 資料來源追蹤：'info_cfg' | 'manual' | 'demo' | null
+     後端與模組四靠它決定要不要標「示範值」、審閱頁靠它顯示來源 */
+  src: { height:null, weight:null, hr:null },
+  demo: null,       // 隨機示範病患 {patient, split, label}；只有載入示範影像時才有
+};
+
+const $ = (sel) => document.querySelector(sel);
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmtSize = (b) => b < 1024 ? b + " B" : b < 1024*1024 ? (b/1024).toFixed(0)+" KB" : (b/1024/1024).toFixed(1)+" MB";
+const isCfg = (name) => name.toLowerCase() === "info.cfg";
+const isNii = (name) => /\.nii(\.gz)?$/i.test(name);
+
+
+/* ====================== §2 檔案上傳 ====================== */
+
+const drop = $("#drop"), fileInput = $("#fileInput");
+drop.addEventListener("click", () => fileInput.click());
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); fileInput.click(); } });
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); addFiles(e.dataTransfer.files); });
+fileInput.addEventListener("change", (e) => { addFiles(e.target.files); fileInput.value = ""; });
+
+/* 載入示範影像後又加入自己的檔案時，先移除示範檔（示範帶入的身高體重也一併清掉），並提示使用者，
+   避免把兩位病患的檔案一起送出。 */
+function dropDemoFiles(){
+  if (!state.files.some(f => f.builtin)) return false;
+  state.files = state.files.filter(f => !f.builtin);
+  state.demo = null;
+  for (const k of ["height","weight"]){
+    if (state.src[k] === "info_cfg"){ document.querySelector(`[name="${k}"]`).value = ""; state.src[k] = null; }
+  }
+  return true;
+}
+
+function addFiles(fileList){
+  if (fileList.length && dropDemoFiles()){
+    setStatus("info", "已移除示範影像，改用你上傳的檔案（示範影像與自己的檔案不會混在一起送出）。");
+  }
+  for (const f of fileList){
+    const kindOk = isNii(f.name) || isCfg(f.name);
+    const sizeOk = f.size <= MAX_BYTES;
+    const item = { name:f.name, size:f.size, raw:f, ok:kindOk && sizeOk,
+                   reason: !kindOk ? "不是 .nii / .nii.gz / Info.cfg" : (!sizeOk ? "檔案超過 200 MB" : "") };
+    state.files.push(item);
+    if (item.ok && isCfg(f.name)) readInfoCfg(f);
+  }
+  renderFiles(); refresh();
+}
+
+function removeFile(i){
+  const f = state.files[i];
+  state.files.splice(i, 1);
+  /* 移除 Info.cfg → 把它帶入的欄位一併清掉，不留下來源已不存在的數值 */
+  if (f && isCfg(f.name) && !state.files.some(x => x.ok && isCfg(x.name))){
+    for (const k of ["height","weight"]){
+      if (state.src[k] === "info_cfg"){ document.querySelector(`[name="${k}"]`).value = ""; state.src[k] = null; }
+    }
+  }
+  renderFiles(); refresh();
+}
+
+function renderFiles(){
+  const box = $("#filelist");
+  box.innerHTML = "";
+  if (state.files.some(f => f.builtin)){
+    const h = document.createElement("div");
+    h.className = "demo-label";   // 比照欄位標籤 16 px、白色
+    h.textContent = "示範影像：" + (state.demo ? state.demo.label : "ACDC");
+    box.appendChild(h);
+  }
+  state.files.forEach((f, i) => {
+    const div = document.createElement("div");
+    div.className = "fileitem" + (f.ok ? "" : " bad");
+    div.innerHTML =
+      `<span class="nm">${escapeHtml(f.name)}${f.ok ? "" : ` <span class="why">（${f.reason}）</span>`}</span>
+       <span class="sz">${fmtSize(f.size)}</span>
+       <button type="button" class="rm" aria-label="移除 ${escapeHtml(f.name)}">×</button>`;
+    div.querySelector(".rm").addEventListener("click", () => removeFile(i));
+    box.appendChild(div);
+  });
+}
+
+/* Info.cfg 範例：「Height: 184.0」「Weight: 95.0」。用 FileReader 在瀏覽器端讀，不經過後端 */
+function readInfoCfg(file){
+  const rd = new FileReader();
+  rd.onload = () => {
+    const text = String(rd.result);
+    for (const [key, field] of [["Height","height"],["Weight","weight"]]){
+      const m = text.match(new RegExp("^\\s*" + key + "\\s*:\\s*([0-9.]+)", "mi"));
+      const el = document.querySelector(`[name="${field}"]`);
+      /* 使用者已手動輸入的欄位不要被蓋掉 */
+      if (m && state.src[field] !== "manual"){ el.value = m[1]; state.src[field] = "info_cfg"; }
+    }
+    refresh();
+  };
+  rd.readAsText(file);
+}
+
+
+/* ====================== §3 驗證與打包 ====================== */
+
+const chipBox = $("#historyChips");
+HISTORY_OPTIONS.forEach(opt => {
+  const el = document.createElement("div");
+  el.className = "chip"; el.textContent = opt; el.setAttribute("role", "button"); el.tabIndex = 0;
+  const toggle = () => {
+    el.classList.toggle("on");
+    state.history = [...chipBox.querySelectorAll(".chip.on")].map(c => c.textContent);
+    refresh();
+  };
+  el.addEventListener("click", toggle);
+  el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " "){ e.preventDefault(); toggle(); } });
+  chipBox.appendChild(el);
+});
+
+const raw = (name) => {
+  const el = document.querySelector(`[name="${name}"]`);
+  return el ? el.value.trim() : "";
+};
+
+function combinedHistory(){
+  const other = raw("history_other");
+  return (other ? [...state.history, other] : state.history).join("、");
+}
+
+function validateField(name){
+  const rule = RULES[name];
+  if (!rule) return null;
+  const v = rule.type === "history" ? combinedHistory() : raw(name);
+  if (v === "") return rule.required ? (rule.reqMsg || rule.msg) : null;
+  if (rule.type === "int" || rule.type === "float"){
+    const num = Number(v);
+    if (Number.isNaN(num)) return rule.msg;
+    if (rule.type === "int" && !Number.isInteger(num)) return rule.msg;
+    if (num < rule.min) return rule.minMsg || rule.msg;
+    if (num > rule.max) return rule.msg;
+  }
+  if (rule.type === "pattern" && !rule.re.test(v)) return rule.msg;
+  if (rule.type === "text" && rule.maxLen && v.length > rule.maxLen) return rule.msg;
+  if (rule.type === "history" && [...v].length > rule.maxLen) return rule.msg;
+  if (rule.type === "date" && !dateOk(v)) return rule.msg;
+  /* 出生日期換算的年齡要 18–120（算到今天） */
+  if (name === "birthdate"){
+    const age = calcAge(v, todayStr());
+    if (age < rule.minAge) return rule.minMsg;
+    if (age > rule.maxAge) return rule.maxMsg;
+  }
+  if (name === "bp"){
+    const [sys, dia] = v.split("/").map(Number);
+    /* 範圍與後端 app.py 的 BP_SYS_RANGE / BP_DIA_RANGE 一致 */
+    if (sys < 60 || sys > 260 || dia < 30 || dia > 160) return "血壓數值超出合理範圍（收縮壓 60–260、舒張壓 30–160 mmHg）";
+    if (sys <= dia) return "收縮壓必須大於舒張壓";
+  }
+  return null;
+}
+
+function showFieldError(name, msg){
+  const wrap = document.querySelector(`.field[data-field="${name}"]`);
+  if (!wrap) return;
+  wrap.classList.toggle("invalid", !!msg);
+  const box = wrap.querySelector(".err-msg");
+  if (box) box.textContent = msg || "";
+}
+
+function validateAll(){
+  state.errors = {};
+  for (const name of Object.keys(RULES)){
+    const msg = validateField(name);
+    if (msg) state.errors[name] = msg;
+    showFieldError(name, msg);
+  }
+  if (state.errors.history_other) $("#f_hist").closest("details").open = true;
+  return Object.keys(state.errors).length === 0;
+}
+
+/* Mosteller：BSA (m²) = √(身高 cm × 體重 kg ÷ 3600)，與原始 repo 的 portable_metrics 一致 */
+function calcBSA(){
+  const h = Number(raw("height")), w = Number(raw("weight"));
+  if (!h || !w) return null;
+  return +Math.sqrt(h * w / 3600).toFixed(3);
+}
+
+/* 哪些欄位是示範值 → 模組四 patient._meta.demo_fields。
+   BSA 由身高體重算出，所以只要身高或體重其中一個是示範值，BSA 也算示範值。 */
+function demoFields(){
+  const f = [];
+  const has = (n) => raw(n) !== "";
+  if (has("height") && state.src.height === "demo") f.push("height_cm");
+  if (has("weight") && state.src.weight === "demo") f.push("weight_kg");
+  if (calcBSA() !== null && (state.src.height === "demo" || state.src.weight === "demo")) f.push("bsa_m2");
+  if (has("hr") && state.src.hr === "demo") f.push("hr");
+  return f;
+}
+
+/* 目前仍保留在清單裡的內建示範檔名（只有名稱，沒有路徑；後端會再用白名單檢查） */
+function demoNames(){ return state.files.filter(f => f.builtin && f.ok).map(f => f.name); }
+
+function buildPayload(){
+  const bsa = calcBSA();
+  const srcOf = (k) => raw(k) === "" ? null : state.src[k];
+
+  return {
+    schema_version: "1.1",
+    submitted_at: new Date().toISOString(),
+    deidentified: $("#deid").checked,
+    patient: {
+      id:      raw("id")   || null,
+      /* 送姓名與出生日期（年齡由後端依出生日期計算） */
+      name:      raw("name")      || null,
+      birthdate: raw("birthdate") || null,
+      sex:     raw("sex")  || null,
+      bp:      raw("bp")   || null,
+      hr:      raw("hr")   ? Number(raw("hr"))   : null,
+      history: combinedHistory() || null,
+      indication: raw("indication") || null,   // 選填
+      /* 不送檢查日期（後端在送出時填入當天，只寫進報告，不交給模組五） */
+      _meta:   { demo_fields: demoFields() },
+    },
+    anthropometrics: {
+      height_cm: raw("height") ? Number(raw("height")) : null,
+      weight_kg: raw("weight") ? Number(raw("weight")) : null,
+      bsa_m2:    bsa,
+      height_source: srcOf("height"),     // info_cfg | manual | demo | null
+      weight_source: srcOf("weight"),
+    },
+    acquisition: {
+      phase_source: raw("phase_source"),
+      files: state.files.filter(f => f.ok).map(f => ({ filename:f.name, bytes:f.size })),
+    },
+    client: { module:"module6-frontend", prototype:true },
+    ...(demoNames().length ? { use_demo_files: true, demo_file_names: demoNames(),
+                               ...(state.demo ? { demo_patient: state.demo.patient } : {}) } : {}),
+  };
+}
+
+/* 身高體重的來源顯示在整列下方一行；心率不顯示來源。
+   身高、體重兩格都還是 Info.cfg 的值才顯示；只要改過其中一格就不顯示。
+   示範影像與自己上傳的 Info.cfg 分開寫（自己上傳的檔案不一定來自 ACDC）。
+   state.src 追蹤來源：送出時的 height_source／weight_source 與示範值標記都靠它。 */
+function renderSrc(){
+  const el = $("#srcHW");
+  const fromCfg = ["height","weight"].every(k => raw(k) !== "" && state.src[k] === "info_cfg");
+  el.textContent = !fromCfg ? ""
+    : state.demo ? "此身高體重，預設為ACDC資料集的身高體重。"
+    : "此身高體重取自上傳的 Info.cfg。";
+  el.hidden = !fromCfg;
+}
+
+/* 出生日期下方即時顯示「年齡為：N 歲」（實際以後端計算為準）；出生日期還沒填或不合法時不顯示。 */
+function renderAge(){
+  const el = $("#ageCalc");
+  const bd = raw("birthdate");
+  el.hidden = !dateOk(bd);
+  el.textContent = el.hidden ? "" : `年齡為：${calcAge(bd, todayStr())} 歲`;
+}
+
+function refresh(){
+  const bsa = calcBSA();
+  $("#bsaVal").textContent = bsa ? bsa + " m²" : "— （需身高與體重）";
+  $("#caseTag").textContent = raw("id");
+  renderSrc();
+  renderAge();
+  showFieldError("history_other", validateField("history_other"));
+}
+
+/* 使用者在身高 / 體重 / 心率欄位打字 → 來源改成「手動輸入」。
+   程式自己改 .value 不會觸發 input 事件，所以不會被誤判成手動。 */
+$("#form").addEventListener("input", (e) => {
+  const n = e.target.getAttribute("name");
+  if (n in state.src) state.src[n] = e.target.value.trim() === "" ? null : "manual";
+  refresh();
+});
+$("#form").addEventListener("change", refresh);
+
+document.querySelectorAll("#form [name]").forEach(el => {
+  el.addEventListener("blur", () => {
+    const name = el.getAttribute("name");
+    if (RULES[name]) showFieldError(name, validateField(name));
+  });
+});
+/* 出生日期用日期選擇器選完時不一定會觸發 blur，所以 change 時也檢查一次 */
+document.querySelector('[name="birthdate"]').addEventListener("change", () => {
+  if (raw("birthdate") !== "") showFieldError("birthdate", validateField("birthdate"));
+});
+
+
+/* ====================== §4 送出 ====================== */
+
+function setStatus(kind, text){
+  const el = $("#status");
+  el.className = "status show " + kind;
+  el.textContent = text;
+}
+
+/* 送出後的進度提示：拿不到後端的真實進度，所以用計時器切換文字（畫面上標明是預估）；
+   最後一步（產生報告與 PDF）會一直顯示到收到回應為止。
+   步驟依 app.py create_case() 的實際順序（run_unet → load_metrics（指標＋17 節段）
+   → run_classification → generate_report 兩段＋PDF）；等待上限 6 分鐘。 */
+const SUBMIT_STEPS = [
+  { at:0,     text:"上傳檔案" },
+  { at:1500,  text:"影像分割（U-Net）" },
+  { at:8000,  text:"臨床指標與 17 節段" },
+  { at:14000, text:"疾病分類" },
+  { at:20000, text:"產生報告與 PDF" },
+];
+/* 360 秒＝240（疾病分類子程序上限 integration.CLASSIFY_TIMEOUT_S）＋90（PDF 轉檔上限）＋30（其餘步驟實測約 30 秒）。
+   這是介面等待時間，不是臨床門檻。 */
+const SUBMIT_TIMEOUT_MS = 360000;
+
+function showProgress(idx){
+  const el = $("#status");
+  el.className = "status show info";
+  el.innerHTML = '<span class="small muted">（預估進度，實際依電腦速度而定）</span> ' + SUBMIT_STEPS.map((st, i) =>
+    i < idx ? `<span class="muted">${st.text}</span>`
+    : i === idx ? `<b>${st.text}…</b>`
+    : `<span class="muted">${st.text}</span>`).join(' <span class="muted">→</span> ');
+}
+
+$("#btnSubmit").addEventListener("click", async () => {
+  if (!validateAll()){
+    setStatus("err", "表單有 " + Object.keys(state.errors).length + " 個欄位不符合規則，請修正後再送出。");
+    return;
+  }
+  if (state.files.filter(f => f.ok && isNii(f.name)).length === 0){      // 內建示範檔案也算
+    setStatus("err", "請上傳影像（.nii / .nii.gz）");
+    return;
+  }
+  if (!$("#deid").checked){ setStatus("err", "請先確認去識別化聲明。"); return; }
+  /* 後端上限是「全部檔案加起來」約 200 MB；超過時伺服器可能直接中斷連線，所以先在這裡擋下 */
+  const totalBytes = state.files.filter(f => f.ok && f.raw).reduce((s, f) => s + f.size, 0);
+  if (totalBytes > MAX_BYTES){
+    setStatus("err", `上傳的檔案總大小 ${fmtSize(totalBytes)}，超過 200 MB 上限。請移除不需要的檔案（只需 ED／ES 兩個時相）。`);
+    return;
+  }
+
+  const payload = buildPayload();
+  const btn = $("#btnSubmit");
+  btn.disabled = true;
+  showProgress(0);
+  const timers = SUBMIT_STEPS.slice(1).map((st, i) => setTimeout(() => showProgress(i + 1), st.at));
+  const ctrl = new AbortController();
+  const killer = setTimeout(() => ctrl.abort(), SUBMIT_TIMEOUT_MS);
+  /* 失敗時才恢復按鈕；成功後到跳轉前的 1.2 秒維持停用，避免重複送出 */
+  const cleanup = (restoreBtn = true) => { timers.forEach(clearTimeout); clearTimeout(killer); if (restoreBtn) btn.disabled = false; };
+
+  let res;
+  try { res = await submitToBackend(payload, ctrl.signal); }
+  catch (e) {
+    cleanup();
+    const msg = e.name === "AbortError"
+      ? "超過 6 分鐘沒有回應。伺服器可能仍在處理，請不要重複送出；請查看執行 app.py（或啟動系統.bat）的 cmd 視窗。"
+      : e.name === "TypeError"
+      ? "無法連線到伺服器（伺服器可能已停止，或上傳過大造成連線中斷）。請確認 app.py 視窗還在執行。"
+      : e.message;
+    setStatus("err", "送出失敗：" + msg);
+    return;
+  }
+  cleanup(false);
+  rememberLastCase(res.case_id);
+  const nav = $("#navReview");
+  nav.href = res.result_url; nav.style.display = "";
+  setStatus("ok", `報告已產生（病例 ${res.case_id}，異常發現 ${res.abnormal_findings.length} 項）。即將前往審閱頁…`);
+  setTimeout(() => { window.location.href = res.result_url; }, 1200);
+});
+
+/* 後端有時回 HTML 錯誤頁（413 檔案太大、未預期的 500）。先看 Content-Type，
+   不是 JSON 就顯示「HTTP 狀態碼＋白話說明」，而不是「Unexpected token '<'」。 */
+async function readJsonResponse(r){
+  const ct = r.headers.get("content-type") || "";
+  if (ct.includes("json")){
+    try { return await r.json(); } catch (_) { /* 落到下面的通用訊息 */ }
+  }
+  const hint = r.status === 413 ? "上傳的檔案總大小超過 200 MB 上限"
+             : r.status >= 500 ? "伺服器內部錯誤，請查看執行 app.py（或啟動系統.bat）的 cmd 視窗裡的訊息"
+             : "伺服器回應的格式不正確";
+  throw new Error(`HTTP ${r.status}：${hint}`);
+}
+
+async function submitToBackend(payload, signal){
+  const fd = new FormData();
+  fd.append("meta", JSON.stringify(payload));
+  state.files.filter(f => f.ok && f.raw).forEach(f => fd.append("images", f.raw));   // 含 Info.cfg
+  const r = await fetch("/api/v1/cases", { method:"POST", body: fd, signal });
+  const data = await readJsonResponse(r);
+  if (!r.ok){
+    const e = data.error || {};
+    const fields = e.fields ? "（" + Object.values(e.fields).join("；") + "）" : "";
+    throw new Error(`${e.message || "後端錯誤 " + r.status}${fields}`);
+  }
+  return data;
+}
+
+/* 示範資料（一鍵 demo）：
+   - 表單只帶入身高體重（讀該病患的 Info.cfg；身高體重下方顯示「預設為ACDC資料集的身高體重」）；病歷號、姓名、性別、出生日期、
+     血壓、心率、病史一律不填（ACDC 沒有這些資料），所以這個流程不會產生任何「示範值」標籤。
+   - 上傳區：列出後端內建的 5 個示範檔（可用 × 移除、改傳自己的檔案）。
+     送出時前端不傳檔，只在 meta 加 use_demo_files:true 與檔名，後端自己從固定資料夾複製。 */
+$("#btnDemo").addEventListener("click", async () => {
+  let demo;
+  try {
+    const r = await fetch("/api/v1/demo/random");
+    demo = await readJsonResponse(r);
+    if (!r.ok) throw new Error(demo.error?.message || "讀取失敗");
+  } catch (e) {
+    setStatus("err", "無法載入內建示範檔案：" + e.message);
+    return;
+  }
+  /* 示範按鈕只負責影像。病歷號、姓名、性別、出生日期、血壓、心率、病史都不動，由使用者自己填；
+     報告完全依照使用者輸入（例如填「女」就用女性參考範圍）。身高體重來自該病患的 Info.cfg（真實資料）。 */
+  const set = (k, v) => { const el = document.querySelector(`[name="${k}"]`); if (el) el.value = v; };
+  /* 使用者已手動輸入的身高／體重不覆蓋 */
+  const kept = [];
+  for (const [k, field, label] of [["height","Height","身高"], ["weight","Weight","體重"]]){
+    if (state.src[k] === "manual"){ kept.push(label); continue; }
+    set(k, demo.info[field] ?? "");
+    state.src[k] = demo.info[field] != null ? "info_cfg" : null;
+  }
+  state.demo = { patient: demo.patient, split: demo.split, label: demo.label };
+  state.files = demo.files.map(f => ({ name:f.name, size:f.size, raw:null, ok:true, builtin:true, reason:"" }));
+  renderFiles(); validateAll(); refresh();
+  setStatus("info", `已載入示範影像：${demo.label}。` +
+    (kept.length ? `已保留你手動輸入的${kept.join("、")}；` : "身高體重來自該病患的 Info.cfg；") +
+    "請自行填寫病歷號、姓名、性別、出生日期、血壓、心率後送出。");
+});
+
+$("#btnReset").addEventListener("click", () => {
+  $("#form").reset();
+  state.files = []; state.history = []; state.errors = {};
+  state.src = { height:null, weight:null, hr:null };
+  state.demo = null;
+  chipBox.querySelectorAll(".chip").forEach(c => c.classList.remove("on"));
+  document.querySelectorAll(".field").forEach(f => f.classList.remove("invalid"));
+  $("#status").className = "status";
+  renderFiles(); refresh();
+});
+
+/* 從審閱頁回到「新增檢查」後，頂欄仍有「審閱」連結，可以回到最近看的病例。
+   最近病例編號存在瀏覽器的 localStorage（只有病例編號，沒有其他病患資料；審閱頁 result.html 也會寫入同一個鍵）。
+   開頁時先問後端這個病例還在不在：在才顯示連結；不在（例如已移到待刪區）就隱藏並清掉。
+   「清空」只清表單，不動這個連結。 */
+const LAST_CASE_KEY = "cardiac_last_case";
+function rememberLastCase(id){
+  try { if (id) localStorage.setItem(LAST_CASE_KEY, id); } catch (_) { /* 瀏覽器不允許儲存時就不記 */ }
+}
+async function restoreReviewLink(){
+  let id = null;
+  try { id = localStorage.getItem(LAST_CASE_KEY); } catch (_) { return; }
+  if (!id) return;
+  const nav = $("#navReview");
+  try {
+    const r = await fetch(`/api/v1/cases/${encodeURIComponent(id)}/report`);
+    if (r.ok){
+      nav.href = "/result?case=" + encodeURIComponent(id);
+      nav.style.display = "";
+      return;
+    }
+    if (r.status === 404){ try { localStorage.removeItem(LAST_CASE_KEY); } catch (_) {} }
+  } catch (_) { /* 連不到伺服器時先不顯示，也不清掉 */ }
+  nav.style.display = "none";
+}
+
+document.getElementById("f_birthdate").max = todayStr();   // 日期選擇器不能選未來
+refresh();
+restoreReviewLink();
+</script>
+</body>
+</html>

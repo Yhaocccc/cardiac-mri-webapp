@@ -1,0 +1,6 @@
+{
+  "enabled": false,
+  "pack_dir": "../../模組五_診斷建議/cmr_module5_pack",
+  "hf_home": "../../.venv/module5-hf-cache",
+  "offline": true
+}

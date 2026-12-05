@@ -1,0 +1,54 @@
+# 交付包的忽略規則（路徑以本資料夾為根）
+
+# 病例輸出、示範資料、驗收樁資料
+/模組六_前端/webapp/static/cases/
+/模組六_前端/webapp/demo_data/
+/模組六_前端/webapp/mock/
+
+# 接收者自備、不可散布的目錄（原始 repo、分類模型、資料集、虛擬環境）
+/Cardiac_MRI_Diagnosis/
+/模組二_疾病分類/
+/資料集/
+/.venv/
+/venv/
+
+# Python 與工具快取
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# 醫學影像
+*.nii
+*.nii.gz
+*.dcm
+*.mha
+*.mhd
+
+# 模型與權重
+*.pth
+*.pt
+*.pkl
+*.joblib
+*.ckpt
+*.onnx
+*.safetensors
+*.gguf
+
+# 壓縮檔與報告輸出
+*.zip
+*.7z
+*.rar
+*.tar
+*.tgz
+*.gz
+*.pdf
+
+# 系統與編輯器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+.env

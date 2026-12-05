@@ -1,0 +1,1014 @@
+<!DOCTYPE html>
+<!--
+================================================================================
+  心臟 MRI 分割輔助系統 — 審閱頁（模組六）
+  這一頁不知道「報告長什麼樣」：它向後端要一包 JSON（GET /api/v1/cases/<id>/report），
+  再自己畫成三欄審閱介面。左＝病例資訊與分析狀態、中＝影像、右＝指標。
+  樣式集中在 /static/css/theme.css，與輸入頁共用。
+================================================================================
+-->
+<html lang="zh-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>審閱｜心臟MRI分割輔助診斷系統</title>
+<link rel="stylesheet" href="/static/css/theme.css">
+<style>
+/* 只用在審閱頁的樣式。
+   區塊標題 15 px 白色（輸入頁是 16 px，這頁小 1 px）。
+   研究分數橫條和上下文字留距離、列距 8 px；第一名與第二名的分數差距那一行白色 14 px。 */
+.review .sec-title{font-size:15px;color:#fff}
+.cls-bars{display:grid;grid-template-columns:auto 1fr auto;gap:8px 8px;align-items:center;font-size:var(--fs-small);margin:4px 0;font-variant-numeric:tabular-nums}
+.score-gap{margin:0;font-size:14px;color:#fff}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#5aa9ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2-5 4 10 2-5h6"/></svg>
+    <span>心臟MRI分割輔助診斷系統</span>
+  </div>
+  <nav class="topnav" aria-label="主要流程">
+    <a href="/">新增檢查</a>
+    <a id="navReview" href="#" aria-current="page">審閱</a>
+  </nav>
+  <div class="spacer"></div>
+  <span class="case-id" id="caseTag"></span>
+  <span class="research-tag">僅供研究使用 · 非臨床診斷</span>
+</header>
+
+<div class="review" id="root"><div class="loading" style="flex:1">載入中…</div></div>
+
+<script>
+/* ---------- 1. 從網址取出 case id ---------- */
+const caseId = new URLSearchParams(location.search).get("case");
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const show = v => (v === null || v === undefined || v === "" ? "—" : esc(v));
+
+if (caseId){
+  document.getElementById("caseTag").textContent = caseId;
+  document.getElementById("navReview").href = "/result?case=" + encodeURIComponent(caseId);
+}
+
+/* ---------- 2. 跟後端要資料，然後自己畫 ---------- */
+(async () => {
+  const root = document.getElementById("root");
+  if (!caseId){ root.innerHTML = '<div class="errbox" style="flex:1">網址缺少 case 參數。</div>'; return; }
+  let d;
+  try {
+    const r = await fetch(`/api/v1/cases/${encodeURIComponent(caseId)}/report`);
+    d = await r.json();
+    if (!r.ok) throw new Error(d.error?.message || "讀取失敗");
+    /* 記住最近看的病例，回到「新增檢查」時頂欄仍有「審閱」連結（鍵名與 intake.html 相同） */
+    try { localStorage.setItem("cardiac_last_case", caseId); } catch (_) { /* 不允許儲存就不記 */ }
+  } catch (e) {
+    root.innerHTML = `<div class="errbox" style="flex:1">讀取病例失敗：${esc(e.message)}</div>`;
+    return;
+  }
+  let sl = null, slReason = "";       // 沒有遮罩時後端回 404 NO_SLICES → 影像區顯示「尚無分割結果」
+  try {
+    const r2 = await fetch(`/api/v1/cases/${encodeURIComponent(caseId)}/slices`);
+    const j2 = await r2.json();
+    if (r2.ok) sl = j2; else slReason = j2.error?.message || "";
+  } catch (e) { /* 當作沒有切片 */ }
+  window.__slReason = slReason;
+  render(d, sl);
+})();
+
+/* ---------- 3. 小工具：圖示 ---------- */
+const ICON = {
+  done: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#5aa9ff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg>',
+  warn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f0a24a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg>',
+  none: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#adbdda" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 12h12"/></svg>',
+};
+
+/* ---------- 4. 各區塊 ---------- */
+const SRC_TEXT = {info_cfg:"來自 Info.cfg", manual:"手動輸入", demo:"示範值"};
+
+/* 「病例資訊」含「檢查適應症」「檢查日期」「姓名」「出生日期」（來自 patient.json；沒填或舊病例顯示「未提供」）。
+   這是本機網頁畫面，不經過模組五，日期可以顯示。文字一律經過 esc()。
+   年齡是後端依出生日期算出的值。 */
+function patientBlock(d){
+  const p = d.patient, f = d.clinical_facts || {};
+  const sex = p?.sex ?? f.sex, age = p?.age ?? f.age;
+  const sexAge = (sex || age != null) ? `${show(sex)} / ${age != null ? esc(age) + " 歲" : "—"}` : "未提供";
+  const bsa = p?.bsa_m2 ?? f.bsa;
+  const hu = p?.height_cm != null ? `${esc(p.height_cm)} <span class="muted">cm</span>` : "—";
+  const wu = p?.weight_kg != null ? `${esc(p.weight_kg)} <span class="muted">kg</span>` : "—";
+  const bu = bsa != null ? `${esc(bsa)} <span class="muted">m²</span>` : "—";
+
+  let note;
+  if (!p) note = "此病例沒有記錄身高體重的資料（舊病例）。";
+  else {
+    const hs = SRC_TEXT[p.height_source], ws = SRC_TEXT[p.weight_source];
+    if (!hs && !ws) note = "身高體重來源未標示";
+    else if (hs === ws) note = hs === "示範值" ? "身高體重為示範值" : `身高體重${hs}`;
+    else note = `身高：${hs || "來源未標示"}；體重：${ws || "來源未標示"}`;
+    note += " · BSA 以 Mosteller 計算";
+  }
+  return `
+  <section class="sec">
+    <h2 class="sec-title">病例資訊</h2>
+    <div class="kv">
+      <span>病例號</span><span class="mono">${esc(p?.id ?? d.case_id)}</span>
+      ${p?.id && p.id !== d.case_id ? `<span>檢查編號</span><span class="mono">${esc(d.case_id)}</span>` : ""}
+      <span>姓名</span><span>${p?.name ? esc(p.name) : "未提供"}</span>
+      <span>出生日期</span><span class="mono">${p?.birthdate ? esc(p.birthdate) : "未提供"}</span>
+      <span>性別 / 年齡</span><span>${sexAge}</span>
+      <span>身高</span><span class="mono">${hu}</span>
+      <span>體重</span><span class="mono">${wu}</span>
+      <span>BSA</span><span class="mono">${bu}</span>
+      <span>檢查適應症</span><span>${p?.indication ? esc(p.indication) : "未提供"}</span>
+      <span>檢查日期</span><span class="mono">${p?.exam_date ? esc(p.exam_date) : "未提供"}</span>
+    </div>
+    <p class="small">${esc(note)}</p>
+  </section>`;
+}
+
+function examBlock(sl){
+  const ph = sl?.phases;
+  const n = ph ? Object.values(ph)[0]?.n_slices : null;
+  const thick = sl?.slice_thickness_mm;
+  const slicesTxt = n ? `${n} 層${thick ? " · " + thick + " mm" : ""}` : "—";
+  let edes = "—";
+  if (ph && ph.ED && ph.ES) edes = `幀 ${show(ph.ED.frame)} / 幀 ${show(ph.ES.frame)}`;
+  else if (ph) edes = `未判定（僅顯示幀 ${show(Object.values(ph)[0].frame)}）`;   // 沒有 Info.cfg 時不猜 ED / ES
+  return `
+  <section class="sec">
+    <h2 class="sec-title">檢查</h2>
+    <div class="kv">
+      <span>序列</span><span>短軸 cine</span>
+      <span>切片</span><span class="mono">${slicesTxt}</span>
+      <span>ED / ES</span><span class="mono">${edes}</span>
+    </div>
+  </section>`;
+}
+
+/* 17 節段（模組二的 AHA 映射）QC 的白話說明。
+   這是「節段角度定位」的品質提醒，不是分析失敗，也與模組三的全域 QC 無關。
+   RVIP 事件是每張切片一筆；舊病例沒有 breakdown 欄位時退回只顯示件數。
+   每個代碼一句、寫出對這一例的後果（一句一行）。代碼的意思出自原始 repo 的 aha_mapping：
+   RVIP_NOT_FOUND 的切片被跳過、不納入 17 節段；LOW_CONFIDENCE 參考相鄰切片校正；ANGLE_JUMP 之後一律平滑；
+   PHASE_SLICE_MISSING 該層不計。 */
+const REGIONAL_QC_CODES = {
+  AHA_RVIP_NOT_FOUND:      n => `${n} 張切片看不到右心室與心肌的交界，不納入 17 節段計算。`,
+  AHA_RVIP_LOW_CONFIDENCE: n => `${n} 張切片的右心室插入點較不確定，已參考相鄰切片校正方向。`,
+  AHA_RVIP_ANGLE_JUMP:     n => `相鄰切片的右心室插入點方向變化較大 ${n} 處，已自動平滑。`,
+  AHA_PHASE_SLICE_MISSING: n => `${n} 張切片找不到左心室腔或心肌，該層不計。`,
+};
+/* 回傳一句一行（以換行字元分隔）；沒有提醒時回傳空字串（左右欄都用這個當條件，G4） */
+function regionalQcText(qc){
+  if (!qc) return "";
+  const fails = Number(qc.qc_fail_count) || 0, warns = Number(qc.qc_warn_count) || 0;
+  const bd = Array.isArray(qc.breakdown) ? qc.breakdown : [];
+  if (!bd.length) return (fails || warns) ? `節段定位有 ${fails + warns} 項提醒（明細未記錄）。` : "";
+  let other = 0;
+  const parts = [];
+  bd.forEach(b => {
+    const f = REGIONAL_QC_CODES[b.code];
+    if (f) parts.push(f(b.count)); else other += Number(b.count) || 0;     // 不認得的代碼不顯示英文原文，併到「其他」
+  });
+  other += fails + warns - bd.reduce((s, b) => s + (Number(b.count) || 0), 0);
+  if (other > 0) parts.push(`其他節段定位提醒 ${other} 項。`);
+  return parts.join("\n");
+}
+
+/* 分析狀態的滑鼠提示用醫師看得懂的固定句。
+   讀者是醫師，不是工程師：英文錯誤名稱、電腦路徑、程式名稱、權重版本都不顯示。
+   原始訊息留在病例資料夾的 pipeline.json（給開發者除錯），這裡只決定畫面上的文字。
+   對照依據：integration.run_unet()／run_classification()／fallback_classification()、app.py load_metrics() 的 note 寫法；
+   「Profile requires available feature」出自原始 repo disease_inference.py 第 536 行（分類需要的特徵值是空的）。 */
+const ASK_ADMIN = "如持續發生請洽系統管理人員。";
+const TECH_RE = /[A-Za-z]\w*(Error|Exception)\b|Traceback|[A-Za-z]:[\\\/]|\/[\w.\-]+\/[\w.\-]+|不合規格|寫入失敗/;
+function isTechNote(s){ return TECH_RE.test(String(s || "")); }
+function unetNote(m1){
+  if (!m1) return "";
+  const note = String(m1.note || "");
+  if (m1.status === "done"){
+    const dices = Array.isArray(m1.dice_vs_gt) ? m1.dice_vs_gt : [];
+    const n = (note.match(/（(\d+) 幀/) || [])[1] || (dices.length || "");
+    let s = `影像分割完成${n ? `（${n} 個時相）` : ""}`;
+    if (dices.length){
+      const fmt = v => (typeof v === "number" ? v.toFixed(3) : "—");
+      s += "；與上傳的人工標註比對 Dice：" + dices.map(x => {
+        const fr = (String(x.frame || "").match(/frame(\d+)/) || [])[1];
+        return `${fr ? "幀 " + Number(fr) + " " : ""}左心室 ${fmt(x.LV)}／心肌 ${fmt(x.MYO)}／右心室 ${fmt(x.RV)}`;
+      }).join("；");
+    }
+    return s;
+  }
+  if (m1.status === "skipped"){
+    if (note.includes("權重未提供")) return "系統未安裝自動分割模型，未執行自動分割；有上傳人工標註遮罩時改用人工標註。";
+    if (note.includes("找不到可分割")) return "找不到可自動分割的單一時相影像（檔名需含 _frame 與幀號），未執行自動分割。";
+    return "未執行自動分割。";
+  }
+  if (m1.status === "failed") return "影像分割未完成，請確認上傳的影像檔；" + ASK_ADMIN;
+  return "";
+}
+function classificationNote(m2){
+  const raw = String(m2?.note || "");
+  const part = raw.includes("疾病分類：") ? raw.slice(raw.indexOf("疾病分類：") + 5) : raw;
+  if (part.includes("Profile requires available feature")) return "資料不足，無法分類：缺少分類需要的數值（例如需要身高、體重才能計算的指數化數值）。";
+  if (part.includes("沒有分割遮罩")) return "沒有分割遮罩，無法做疾病分類。";
+  if (part.includes("分割品質檢查未通過") || part.includes("QC 未通過")) return "分割品質檢查未通過，不做疾病分類。";
+  if (part.includes("模型不在")) return "系統未安裝疾病分類模型。";
+  if (part.includes("遮罩來源未標示")) return "遮罩來源無法確認，不做疾病分類。";
+  if (part.includes("逾時")) return "疾病分類處理時間過長而中止；" + ASK_ADMIN;
+  return "疾病分類未完成；" + ASK_ADMIN;
+}
+function regionalNaNote(d){
+  if (d.module3_qc?.geometry_mismatch) return "ED 與 ES 影像不一致（可能不是同一次檢查的影像），17 節段無法計算。";
+  return "17 節段無法計算；" + ASK_ADMIN;
+}
+function module5Note(note){
+  const s = String(note || "");
+  if (!s) return "";
+  if (s === "模組五尚未接上") return "診斷建議功能尚未接上。";
+  if (isTechNote(s)) return "系統處理時發生問題；" + ASK_ADMIN;
+  return s.replace(/模組五/g, "診斷建議功能");
+}
+
+/* 每一列：{icon, text, cls}；依 pipeline 與實際資料決定，不把 stub 當完成 */
+function statusItems(d){
+  const pl = d.pipeline;
+  if (!Array.isArray(pl)) return [{icon:"none", text:"狀態未記錄", cls:"skip"}];
+  const byMod = {}; pl.forEach(x => byMod[x.module] = x);
+  const items = [];
+  const m1 = byMod[1], m2 = byMod[2], m3 = byMod[3], m4 = byMod[4], m5 = byMod[5];
+
+  /* 依後端回報的 status 顯示（失敗、略過、未執行分開寫） */
+  const m1s = m1?.status, m1note = unetNote(m1);          // 醫師用的白話
+  items.push(m1s === "done"    ? {icon:"done", text:"影像分割（U-Net）", note:m1note}
+           : m1s === "failed"  ? {icon:"warn", text:"影像分割（U-Net 失敗）", note:m1note}
+           : m1s === "skipped" ? {icon:"none", text:"影像分割（略過）", cls:"skip", note:m1note}
+                               : {icon:"none", text:"影像分割（未執行）", cls:"skip"});
+  /* 疾病分類
+     - research：有「研究候選」。分類模組的決策政策 validated=false → 一律「需人工審閱」，**不可顯示成藍勾的完成診斷**，
+       用橘色驚嘆號；滑鼠提示列出候選排名與研究分數（分數不是機率）與模型說明。
+     - skipped／failed：模型沒給候選（資料不足、QC 未通過、失敗…），note 放原因。
+     - stub 或沒有 status（舊病例）：維持「未實作」。 */
+  const m2s = m2?.status, cl = d.classification;
+  if (m2s === "research"){
+    const zh = cl?.top_candidate_zh || "";
+    const rank = (cl?.candidate_ranking_zh || []).join(" > ");
+    const sc = cl?.research_scores || {}, zhMap = {};
+    (cl?.candidate_ranking || []).forEach((c, i) => zhMap[c] = (cl.candidate_ranking_zh || [])[i] || c);
+    const scoreTxt = Object.keys(sc).sort((a, b) => sc[b] - sc[a]).map(k => `${zhMap[k] || k} ${sc[k].toFixed(3)}`).join("、");
+    /* 研究分數那一行的下一行是分數說明（同一列的狀態文字已寫「（需人工審閱）」）。
+       RESEARCH_SCORE_NOTE 定義在下面 classificationBlock 前；這個函式在讀完病例資料後才呼叫，那時整段程式已執行完。
+       模型說明不在畫面上顯示（報告「二、檢查方法」有寫）。 */
+    const tip = [rank ? `候選排序：${rank}` : "",
+                 scoreTxt ? `研究分數：${scoreTxt}` : "",          // 標題不加括號，說明句已寫不代表機率
+                 scoreTxt ? RESEARCH_SCORE_NOTE : ""].filter(Boolean).join("\n");
+    items.push({icon:"warn", text:`疾病分類 · 研究候選${zh ? "：" + zh : ""}（需人工審閱）`, note:tip});
+  }
+  else if (m2s === "skipped") items.push({icon:"none", text:"疾病分類（未分類）", cls:"skip", note:classificationNote(m2)});
+  else if (m2s === "failed")  items.push({icon:"warn", text:"疾病分類（失敗，未分類）", note:classificationNote(m2)});
+  else items.push({icon:"none", text:"疾病分類（未實作）", cls:"skip"});
+  /*
+     - 沒有遮罩時 m3.status 是 "skipped"（舊病例可能是 "stub"，兩者都要能顯示）
+     - 模組三有全域 QC（report.json 的 module3_qc）：FAIL／WARN 要在分析狀態裡看得到 */
+  const m3mock = m3?.status === "stub";
+  const q3 = d.module3_qc;
+  if (m3?.status === "done"){
+    const flagTitle = q3 && q3.text ? q3.text : "";
+    if (q3?.status === "FAIL") items.push({icon:"warn", text:"臨床指標 · QC 未通過（相關指標不判讀）", note:flagTitle});
+    else if (q3?.status === "WARN") items.push({icon:"warn", text:"臨床指標 · QC 警示", note:flagTitle});
+    else items.push({icon:"done", text:"臨床指標"});
+  }
+  else if (m3mock) items.push({icon:"warn", text:"臨床指標（樁資料，非真實計算）"});
+  else if (m3?.status === "skipped") items.push({icon:"none", text:"臨床指標（無法計算：沒有遮罩）", cls:"skip",
+                                            note:"沒有可用的分割結果（只有影像，且沒有自動分割結果或人工標註遮罩），無法計算指標。"});
+  else items.push({icon:"none", text:"臨床指標（未執行）", cls:"skip"});
+
+  const qc = d.regional?.qc;
+  if (d.regional){
+    if (m3mock) items.push({icon:"warn", text:"17 節段分析（樁資料）"});
+    /* 分割品質檢查（module3_qc）未通過 → 17 節段只列數值、不判讀 */
+    else if (d.regional.qc_blocked) items.push({icon:"warn", text:"17 節段分析 · QC 未通過（不判讀）",
+                  note:`分割品質檢查未通過：${d.regional.qc_block_text || ""}`});
+    /* 舊病例沒有 thickness_unit（當時壁厚是體素單位，不是 mm） */
+    else if (d.regional.thickness_unit !== "mm") items.push({icon:"warn", text:"17 節段分析 · 舊版計算（壁厚單位不可信）",
+                  note:"此病例是修正前計算的：壁厚數值是體素單位，不是 mm。請重新送出一次。"});
+    else if (qc && regionalQcText(qc)){
+      /* 寫成節段分配的提醒（不寫「QC 失敗 N、警示 N」，以免被誤會成分析失敗），細節放在滑鼠提示。
+         條件和右欄 regionalBlock() 相同（regionalQcText 有內容），嚴重度是 unavailable 的 AHA_PHASE_SLICE_MISSING 也算。
+         左欄在畫面左側，所以寫「全域指標」不寫「上方」。 */
+      items.push({icon:"warn", text:"17 節段分析 · 節段分配 QC 有提醒",
+                  note:`${regionalQcText(qc)}\n全域指標不受影響。`});
+    }
+    else items.push({icon:"done", text:"17 節段分析"});
+  }
+  /* 即時計算失敗時不使用預存資料，照實寫「無法計算」，原因放在滑鼠提示 */
+  else if (d.regional_note) items.push({icon:"warn", text:"17 節段分析（無法計算）", note:regionalNaNote(d)});
+  else items.push({icon:"none", text:"17 節段分析（無資料）", cls:"skip"});
+
+  const m6 = byMod[6];
+  if (m6?.status === "done") items.push({icon:"done", text:"切片影像" + (String(m6.note || "").includes("僅原始影像") ? "（僅原始影像）" : "")});
+  else if (m6) items.push({icon:"none", text:"切片影像（未產生）", cls:"skip"});
+  items.push(m4?.status === "done" ? {icon:"done", text:"報告生成"}
+                                   : {icon:"none", text:"報告生成（未執行）", cls:"skip"});
+  /* 依模組五插座的實際結果顯示；滑鼠提示放完整的 note。
+     done 也不是「診斷」，只是供醫師參考的草稿，所以用橘色驚嘆號（與疾病分類研究候選同一原則）。 */
+  const m5s = m5?.status, m5raw = m5?.note || "", m5note = module5Note(m5raw);
+  if (m5s === "done")         items.push({icon:"warn", text:"診斷建議（草稿，非診斷）", note:m5note});
+  else if (m5s === "failed")  items.push({icon:"warn", text:"診斷建議（失敗）", note:m5note});
+  else if (m5s === "skipped") items.push({icon:"none", cls:"skip", note:m5note,
+                                          text: m5raw.startsWith("不可評估") ? "診斷建議（不可評估，未產生）" : "診斷建議（尚未接上）"});
+  else items.push({icon:"none", text:"診斷建議（未實作）", cls:"skip"});
+  return items;
+}
+
+function statusBlock(d){
+  const li = statusItems(d).map(x =>
+    `<li class="${x.cls || ""}"${x.note ? ` title="${esc(x.note)}"` : ""}>${ICON[x.icon]}<span>${esc(x.text)}</span></li>`).join("");
+  return `
+  <section class="sec">
+    <h2 class="sec-title">分析狀態</h2>
+    <ul class="status-list">${li}</ul>
+  </section>`;
+}
+
+/* 審閱頁不顯示「未評估」區塊（SCMR 未要求）。函式保留，要恢復就把 ${notAssessedBlock(d)} 加回 reviewBlock。 */
+function notAssessedBlock(d){
+  const na = [...(d.not_assessed || [])];
+  /* 沒填心率時，模組四不會產生 CO / CI 這兩列；它們既不在指標表也不在 not_assessed，
+     這裡依「metric_rows 實際沒有這兩列」補一項，讓醫師知道不是漏掉。 */
+  const keys = new Set((d.metric_rows || []).map(r => r.key));
+  if (keys.has("lv_sv") && !keys.has("co") && !keys.has("ci")){
+    na.unshift({item:"心輸出量（CO）與心臟指數（CI）", text:"未提供心率，無法計算。"});
+  }
+  const body = na.length
+    ? `<ul class="status-list">${na.map(x => `<li>
+         <details class="na"><summary>${esc(x.item)}</summary>
+           <p class="small">${esc(x.text)}</p></details></li>`).join("")}</ul>`
+    : '<p class="small">無</p>';
+  return `
+  <section class="sec">
+    <h2 class="sec-title">未評估（${na.length} 項）</h2>
+    ${body}
+  </section>`;
+}
+
+const PHASE_NAME = {ED:"ED 舒張末期", ES:"ES 收縮末期"};
+const phaseLabel = (key, frame) => PHASE_NAME[key] || `幀 ${frame ?? "—"}（未判定時相）`;
+
+/* ---------- 醫師標註 ----------
+   工具：畫圈（橢圓）、箭頭、文字、手繪；另有「復原」「清除本層」。
+   只畫在畫面上：不保存、不進 PDF 報告、不改動分割遮罩與任何指標。
+   每個「時相＋層」各自一組標註；換層再換回來還在，重新整理頁面就消失。
+   座標用 0–1000 的相對座標（影像區是正方形），視窗縮放時標註跟著影像一起縮放。 */
+const ANNOT_ICON = {
+  ellipse:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><ellipse cx="12" cy="12" rx="9" ry="6.5"/></svg>',
+  arrow:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19L19 5M10 5h9v9"/></svg>',
+  text:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 6V4h14v2M12 4v16M9 20h6"/></svg>',
+  pen:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19z"/></svg>',
+  undo:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg>',
+};
+const ANNOT_TOOLS = [["ellipse","畫圈"],["arrow","箭頭"],["text","文字"],["pen","手繪"]];
+/* 標註顏色：共 12 色，預設紅色。前 4 色直接放在工具列，其餘 8 色在下拉選單。 */
+const ANNOT_COLORS = [
+  ["#ff3b30","紅"],["#ffd60a","黃"],["#22d3ee","青"],["#ffffff","白"],
+  ["#ff9500","橙"],["#a3e635","萊姆綠"],["#34c759","綠"],["#0a84ff","藍"],
+  ["#bf5af2","紫"],["#ff2d92","洋紅"],["#ff9fb2","粉紅"],["#8e8e93","灰"],
+];
+const ANNOT_QUICK = 4;
+const swatchBtn = ([hex, name], cls) =>
+  `<button type="button" class="btn swatch ${cls}" data-color="${hex}" aria-pressed="false" aria-label="${name}" title="${name}"><i style="background:${hex}"></i></button>`;
+function annotToolsHtml(){
+  return `<div class="annot-tools" role="group" aria-label="標註工具（只顯示在畫面上，不保存）"
+      title="標註只顯示在畫面上：不保存、不進報告、不影響分割與指標。Esc 取消工具。">
+    <span class="muted small">標註</span>
+    ${ANNOT_TOOLS.map(([k, name]) =>
+      `<button type="button" class="btn" data-tool="${k}" aria-pressed="false" aria-label="${name}" title="${name}">${ANNOT_ICON[k]}</button>`).join("")}
+    <span class="annot-sep" aria-hidden="true"></span>
+    <div class="annot-colors" role="group" aria-label="標註顏色">
+      ${ANNOT_COLORS.slice(0, ANNOT_QUICK).map(c => swatchBtn(c, "")).join("")}
+      <div class="color-more">
+        <button type="button" class="btn" id="btnColorMore" aria-haspopup="true" aria-expanded="false" aria-label="更多顏色" title="更多顏色">
+          <i class="cur-color" id="curColor"></i><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 3l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+        </button>
+        <div class="color-pop" id="colorPop" hidden>
+          ${ANNOT_COLORS.map(c => swatchBtn(c, "named") .replace("</i></button>", `</i><span>${c[1]}</span></button>`)).join("")}
+        </div>
+      </div>
+    </div>
+    <span class="annot-sep" aria-hidden="true"></span>
+    <button type="button" class="btn" id="btnAnnUndo" aria-label="復原本層最後一筆標註" title="復原（本層最後一筆）">${ANNOT_ICON.undo}</button>
+    <button type="button" class="btn" id="btnAnnClear" title="清除本層所有標註">清除</button>
+  </div>`;
+}
+
+function initAnnot(frame, keyFn, onChange){
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("class", "annot-layer");
+  svg.setAttribute("viewBox", "0 0 1000 1000");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.innerHTML = '<g></g>';
+  frame.appendChild(svg);
+  const g = svg.querySelector("g");
+  const store = {};                         // "ED_3" → [標註, ...]
+  let tool = null, draft = null, textBox = null, color = ANNOT_COLORS[0][0];   // 預設紅色
+  const list = () => (store[keyFn()] ||= []);
+  const pt = e => { const r = svg.getBoundingClientRect();
+    const c = v => Math.min(1000, Math.max(0, Math.round(v)));
+    return [c((e.clientX - r.left) / r.width * 1000), c((e.clientY - r.top) / r.height * 1000)]; };
+  const mk = (tag, attrs) => { const n = document.createElementNS(NS, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
+  function shapeEl(s){
+    const c = s.c || "#ff3b30";
+    if (s.t === "ellipse") return mk("ellipse", {class:"annot-shape", style:`stroke:${c}`,
+      cx:(s.a[0] + s.b[0]) / 2, cy:(s.a[1] + s.b[1]) / 2,
+      rx:Math.abs(s.a[0] - s.b[0]) / 2, ry:Math.abs(s.a[1] - s.b[1]) / 2});
+    if (s.t === "arrow"){
+      const dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1], len = Math.hypot(dx, dy) || 1;
+      const ux = dx / len, uy = dy / len, L = Math.min(32, len * 0.6), W = L * 0.42;
+      const bx = s.b[0] - ux * L, by = s.b[1] - uy * L;
+      const grp = mk("g", {});
+      grp.append(mk("line", {class:"annot-shape", style:`stroke:${c}`,
+        x1:s.a[0], y1:s.a[1], x2:bx + ux * 2, y2:by + uy * 2}));
+      grp.append(mk("polygon", {class:"annot-head", style:`fill:${c}`,
+        points:`${s.b[0]},${s.b[1]} ${bx - uy * W},${by + ux * W} ${bx + uy * W},${by - ux * W}`}));
+      return grp;
+    }
+    if (s.t === "pen") return mk("polyline", {class:"annot-shape", style:`stroke:${c}`,
+      points:s.p.map(q => q.join(",")).join(" ")});
+    const n = mk("text", {class:"annot-text", style:`fill:${c}`, x:s.a[0], y:s.a[1]}); n.textContent = s.s; return n;
+  }
+  function redraw(){ g.replaceChildren(...list().map(shapeEl), ...(draft ? [shapeEl(draft)] : [])); }
+
+  function openText(p){
+    closeText(true);
+    const box = document.createElement("input");
+    box.type = "text"; box.className = "annot-input"; box.maxLength = 40;
+    box.placeholder = "輸入註記，Enter 確定、Esc 取消";
+    box.setAttribute("aria-label", "標註文字");
+    box.style.borderColor = color;
+    box.style.left = Math.min(p[0], 700) / 10 + "%"; box.style.top = p[1] / 10 + "%";
+    frame.appendChild(box);
+    textBox = {box, p:[Math.min(p[0], 700), p[1]], key:keyFn(), c:color};
+    box.addEventListener("keydown", e => {
+      if (e.key === "Enter") closeText(true); else if (e.key === "Escape") closeText(false);
+      e.stopPropagation();
+    });
+    box.addEventListener("blur", () => closeText(true));
+    setTimeout(() => box.focus(), 0);
+  }
+  function closeText(commit){
+    if (!textBox) return;
+    const {box, p, key, c} = textBox; textBox = null;   // 先清掉，避免 remove() 觸發 blur 時重入
+    const s = box.value.trim(); box.remove();
+    if (commit && s) (store[key] ||= []).push({t:"text", a:p, s, c});
+    redraw(); onChange();
+  }
+
+  svg.addEventListener("pointerdown", e => {
+    if (!tool || e.button !== 0) return;
+    e.preventDefault();
+    const p = pt(e);
+    if (tool === "text"){ openText(p); return; }
+    svg.setPointerCapture(e.pointerId);
+    draft = tool === "pen" ? {t:"pen", p:[p], c:color} : {t:tool, a:p, b:p, c:color};
+    redraw();
+  });
+  svg.addEventListener("pointermove", e => {
+    if (!draft) return;
+    const p = pt(e);
+    if (draft.t === "pen"){
+      const l = draft.p[draft.p.length - 1];
+      if (Math.hypot(p[0] - l[0], p[1] - l[1]) >= 4) draft.p.push(p);
+    } else draft.b = p;
+    redraw();
+  });
+  const finish = () => {
+    if (!draft) return;
+    const d = draft; draft = null;
+    const big = d.t === "pen" ? d.p.length > 1 : Math.hypot(d.a[0] - d.b[0], d.a[1] - d.b[1]) > 8;   // 誤點不留
+    if (big) list().push(d);
+    redraw(); onChange();
+  };
+  svg.addEventListener("pointerup", finish);
+  svg.addEventListener("pointercancel", finish);
+
+  return {
+    redraw,
+    tool: () => tool,
+    color: () => color,
+    setColor(c){ color = c; if (textBox) textBox.box.style.borderColor = c; },
+    setTool(t){ closeText(true); tool = (t && tool !== t) ? t : null;
+      svg.classList.toggle("active", !!tool); svg.dataset.tool = tool || ""; return tool; },
+    undo(){ closeText(false); list().pop(); redraw(); onChange(); },
+    clear(){ closeText(false); store[keyFn()] = []; redraw(); onChange(); },
+    has: k => (store[k] || []).length > 0,
+    flush(){ closeText(true); draft = null; },          // 換層、換時相前呼叫
+  };
+}
+
+function centerBlock(sl){
+  const ok = !!sl;
+  const hasMask = ok && sl.has_mask !== false;       // 舊版 index.json 沒有 has_mask → 視為有遮罩
+  const keys = ok ? Object.keys(sl.phases) : ["ED", "ES"];
+  const phaseBtns = keys.map((k, i) =>
+    `<button type="button" class="btn" data-phase="${esc(k)}" aria-pressed="${i === 0}"${ok ? "" : " disabled"}>${
+      esc(ok ? phaseLabel(k, sl.phases[k].frame) : PHASE_NAME[k])}</button>`).join("");
+  const dis = ok ? "" : " disabled";
+  const legend = ok && !hasMask
+    ? '<span class="muted">無分割遮罩</span>'
+    : `<span><i style="background:var(--mask-rv)"></i>右心室</span>
+       <span><i style="background:var(--mask-myo)"></i>心肌</span>
+       <span><i style="background:var(--mask-lv)"></i>左心室腔</span>`;
+  return `
+  <main class="center">
+    <div class="toolbar" role="toolbar" aria-label="影像檢視工具">
+      <div class="segmented">${phaseBtns}</div>
+      <button type="button" class="btn" id="btnMask" aria-pressed="${hasMask}"${hasMask ? "" : " disabled"}>${hasMask || !ok ? "遮罩：顯示" : "遮罩：無"}</button>
+      <div class="legend">${legend}</div>
+      ${ok ? annotToolsHtml() : ""}
+    </div>
+    ${ok && !hasMask ? '<div class="notice-strip" role="note">此病例尚無分割結果，僅顯示原始影像（需上傳遮罩或接入模組一）</div>' : ""}
+    <div class="stage">
+      <div class="frame" id="frame" ${ok ? 'tabindex="0" aria-label="影像區：左右鍵換切片，上下鍵切換時相"' : ""}>
+        ${ok ? `<img id="sliceImg" alt="" style="width:100%;height:100%;display:block;object-fit:contain">
+          <div class="corner tl" id="cTL"></div><div class="corner tr" id="cTR"></div>
+          <div class="corner bl" id="cBL"></div><div class="corner br" id="cBR"></div>`
+        : `<div class="empty">尚無影像可顯示（需上傳影像、遮罩，或接入模組一）${window.__slReason ? `<div class="small" style="margin-top:6px">${esc(window.__slReason)}</div>` : ""}</div>`}
+      </div>
+    </div>
+    <div class="slicebar">
+      <button type="button" class="btn" id="btnPrev" style="width:44px;height:var(--touch)" aria-label="上一層"${dis}>‹</button>
+      <span class="muted small">基底</span>
+      <div id="sliceBtns" role="group" aria-label="切片" style="display:flex;gap:3px;flex-wrap:wrap"></div>
+      <span class="muted small">心尖</span>
+      <button type="button" class="btn" id="btnNext" style="width:44px;height:var(--touch)" aria-label="下一層"${dis}>›</button>
+    </div>
+  </main>`;
+}
+
+/* 影像檢視器：只負責換 <img src>，影像由後端產生（slice_render.py）。
+   鍵盤整頁有效（不用先點影像）：← → 上一張／下一張切片，↑ ↓ 切換 ED／ES。
+   焦點在輸入框、下拉選單、文字區或按住 Ctrl／Alt／Meta 時不攔截。
+   has_mask === false（沒有遮罩）時只有 _n.png：遮罩鈕 disabled、角落標示「未分割影像」。 */
+function initViewer(d, sl){
+  if (!sl) return;
+  const cid = d.case_id;
+  const keys = Object.keys(sl.phases);
+  const hasMask = sl.has_mask !== false;
+  const nFirst = sl.phases[keys[0]].n_slices;
+  // 預設停在後端算好的層（有遮罩：ED 左心室腔最大；沒有遮罩：中間層）；讀不到就退回中間層
+  const st = {phase:keys[0], z:Number.isInteger(sl.default_slice) ? sl.default_slice : Math.ceil(nFirst / 2),
+              mask:hasMask};
+  const img = document.getElementById("sliceImg");
+  const frame = document.getElementById("frame");
+  const nOf = () => sl.phases[st.phase].n_slices;
+  const pad = n => String(n).padStart(2, "0");
+  const url = (phase, z, mask) =>
+    `/static/cases/${encodeURIComponent(cid)}/slices/${phase}_s${pad(z)}_${mask && hasMask ? "m" : "n"}.png`;
+  const srcText = sl.mask_source_text || "來源未標示";
+
+  const btns = document.getElementById("sliceBtns");
+  const annKey = (phase, z) => `${phase}_${z}`;
+  const markAnnotSlices = () => [...btns.children].forEach((b, i) =>
+    b.classList.toggle("has-annot", ann.has(annKey(st.phase, i + 1))));
+  const ann = initAnnot(frame, () => annKey(st.phase, st.z), () => markAnnotSlices());
+  function selectTool(t){
+    const cur = ann.setTool(t);
+    document.querySelectorAll("[data-tool]").forEach(b => b.setAttribute("aria-pressed", b.dataset.tool === cur));
+  }
+  document.querySelectorAll("[data-tool]").forEach(b => b.addEventListener("click", () => selectTool(b.dataset.tool)));
+  document.getElementById("btnAnnUndo").addEventListener("click", () => ann.undo());
+  const pop = document.getElementById("colorPop"), moreBtn = document.getElementById("btnColorMore");
+  const showPop = open => { pop.hidden = !open; moreBtn.setAttribute("aria-expanded", open); };
+  function selectColor(c){
+    ann.setColor(c);
+    document.querySelectorAll("[data-color]").forEach(b => b.setAttribute("aria-pressed", b.dataset.color === c));
+    document.getElementById("curColor").style.background = c;
+    // 選了下拉裡的顏色（不在前 4 色），下拉鈕也標成選取中
+    moreBtn.setAttribute("aria-pressed", !ANNOT_COLORS.slice(0, ANNOT_QUICK).some(x => x[0] === c));
+  }
+  document.querySelectorAll("[data-color]").forEach(b => b.addEventListener("click", () => {
+    selectColor(b.dataset.color); showPop(false);
+    if (!ann.tool()) selectTool("ellipse");          // 還沒選工具就先選色：直接進入畫圈，選完就能畫
+  }));
+  moreBtn.addEventListener("click", e => { e.stopPropagation(); showPop(pop.hidden); });
+  document.addEventListener("click", e => { if (!pop.hidden && !pop.contains(e.target)) showPop(false); });
+  selectColor(ann.color());
+  document.getElementById("btnAnnClear").addEventListener("click", () => ann.clear());
+  function buildSliceButtons(){
+    btns.innerHTML = "";
+    for (let i = 1; i <= nOf(); i++){
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "btn"; b.textContent = i;
+      b.style.cssText = "min-width:34px;height:var(--touch);padding:0";
+      b.setAttribute("aria-label", `第 ${i} 層`);
+      b.addEventListener("click", () => { st.z = i; update(); });
+      btns.appendChild(b);
+    }
+  }
+  function preload(phase){                  // 預先載入該時相所有切片，換層時不閃爍
+    for (let z = 1; z <= sl.phases[phase].n_slices; z++){
+      new Image().src = url(phase, z, true);
+      if (hasMask) new Image().src = url(phase, z, false);
+    }
+  }
+  function update(){
+    ann.flush();                                  // 正在輸入的文字先存到原本那一層
+    st.z = Math.min(Math.max(st.z, 1), nOf());
+    img.src = url(st.phase, st.z, st.mask);
+    img.alt = `${phaseLabel(st.phase, sl.phases[st.phase].frame)} 第 ${st.z} 層${st.mask && hasMask ? "（含遮罩）" : ""}`;
+    document.getElementById("cTL").innerHTML = `${esc(cid)}<br>SAX cine`;
+    const fr = sl.phases[st.phase].frame ?? "—";
+    document.getElementById("cTR").textContent = PHASE_NAME[st.phase] ? `${st.phase} · 幀 ${fr}` : `幀 ${fr}（未判定時相）`;
+    document.getElementById("cBL").textContent = `Slice ${st.z} / ${nOf()}`;
+    document.getElementById("cBR").textContent = hasMask
+      ? `遮罩：${srcText}` + (sl.has_image ? "" : "（無原始影像）")
+      : "未分割影像";
+    document.querySelectorAll("[data-phase]").forEach(b =>
+      b.setAttribute("aria-pressed", b.dataset.phase === st.phase));
+    if (hasMask){
+      const bm = document.getElementById("btnMask");
+      bm.setAttribute("aria-pressed", st.mask);
+      bm.textContent = st.mask ? "遮罩：顯示" : "遮罩：隱藏";
+    }
+    [...btns.children].forEach((b, i) => b.setAttribute("aria-pressed", i + 1 === st.z));
+    ann.redraw(); markAnnotSlices();
+  }
+  function setPhase(p){
+    if (st.phase === p || !sl.phases[p]) return;
+    st.phase = p; preload(p); buildSliceButtons(); update();
+  }
+  document.querySelectorAll("[data-phase]").forEach(b => b.addEventListener("click", () => setPhase(b.dataset.phase)));
+  if (hasMask) document.getElementById("btnMask").addEventListener("click", () => { st.mask = !st.mask; update(); });
+  document.getElementById("btnPrev").addEventListener("click", () => { st.z--; update(); });
+  document.getElementById("btnNext").addEventListener("click", () => { st.z++; update(); });
+  document.addEventListener("keydown", e => {
+    const t = e.target, tag = (t && t.tagName) || "";
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag) || (t && t.isContentEditable) || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (!document.getElementById("sliceImg")) return;          // 審閱頁沒有影像時不處理
+    const k = e.key;
+    if (k === "ArrowLeft") { st.z--; update(); }
+    else if (k === "ArrowRight") { st.z++; update(); }
+    else if (k === "ArrowUp" || k === "ArrowDown") {
+      if (keys.length > 1) setPhase(keys[(keys.indexOf(st.phase) + 1) % keys.length]);
+    } else if (k === "Escape" && !pop.hidden) showPop(false);    // Esc 先關顏色選單
+    else if (k === "Escape" && ann.tool()) selectTool(null);   // 再按一次 Esc 取消標註工具
+    else return;
+    e.preventDefault();
+  });
+  buildSliceButtons(); preload(keys[0]); update();
+}
+
+function metricsBlock(d){
+  const m3mock = Array.isArray(d.pipeline) && d.pipeline.find(x => x.module === 3)?.status === "stub";
+  const ABBR = {lv_edv:"LVEDV",lv_edvi:"LVEDVi",lv_esv:"LVESV",lv_esvi:"LVESVi",lv_sv:"LVSV",
+    lvef:"LVEF",co:"LVCO",ci:"LVCI",myocardial_mass:"LVM",mass_index:"LVMi",
+    rv_edv:"RVEDV",rv_edvi:"RVEDVi",rv_esv:"RVESV",rv_esvi:"RVESVi",rv_sv:"RVSV",lv_svi:"LVSVi",rv_svi:"RVSVi",rvef:"RVEF"};
+  const rowHtml = r => {
+    const abnormal = r.status === "high" || r.status === "low";
+    /* 分割品質檢查未通過的列（qc_blocked）只列數值，狀態欄用橘色標示「QC 未通過，不判讀」，不當作異常也不當作正常 */
+    const flagCell = r.qc_blocked
+      ? `<span class="flag">${esc(r.mark)}</span>`
+      : abnormal
+      ? `<span class="flag">${esc(r.mark)}</span>`
+      : `<span class="muted">${esc(r.mark || "—")}</span>`;
+    const val = r.value === null || r.value === undefined ? "—"
+                : esc(Number.isInteger(r.value) ? r.value.toFixed(1) : r.value);  // 226.0 在 JSON 會變 226
+    return `<tr>
+      <td title="${esc(r.label)}">${esc(ABBR[r.key] || r.label)}</td>
+      <td class="num mono">${val} <span class="muted" style="font-size:var(--fs-small)">${esc(r.unit)}</span>${r.demo ? ' <span class="notice" style="font-size:var(--fs-small)">示範值</span>' : ""}</td>
+      <td class="num mono muted">${esc(r.ref)}</td>
+      <td class="num">${flagCell}</td></tr>`;
+  };
+  /* metric_rows 的 section 欄位：LV / RV。模組三現在也會算右心室，所以分兩張表 */
+  const groups = [["LV","左心室指標"],["RV","右心室指標"]];
+  const all = d.metric_rows || [];
+  const known = new Set(groups.map(g => g[0]));
+  const tables = groups.map(([key,title], i) => {
+    const rs = all.filter(r => r.section === key || (i === 0 && !known.has(r.section)));
+    if (!rs.length) return "";
+    return `
+    <div class="sec-head" style="margin-top:${i ? 14 : 0}px">
+      <h2 class="sec-title">${title}</h2>
+      ${i === 0 ? '<span class="sec-aside">參考範圍：Kawel-Boehm 2020</span>' : ""}
+    </div>
+    <div style="overflow-x:auto">
+      <table class="dtable">
+        <thead><tr><th>項目</th><th class="num">數值</th><th class="num">參考</th><th class="num">狀態</th></tr></thead>
+        <tbody>${rs.map(rowHtml).join("")}</tbody>
+      </table>
+    </div>`;
+  }).join("") || (d.module3_qc?.status === "NOT_RUN"
+      ? '<div class="banner" role="note">無法計算指標：本病例沒有分割遮罩（只上傳影像，且 U-Net 沒有產生遮罩）。</div>'
+      : '<p class="muted">沒有指標資料</p>');
+  /* 全域 QC 說明（FAIL／WARN）放在指標表上方 */
+  const q3 = d.module3_qc;
+  const qcBanner = (q3 && (q3.status === "FAIL" || q3.status === "WARN"))
+    ? `<div class="banner" role="note">分割品質檢查${esc(q3.status === "FAIL" ? "未通過" : "有警示")}：${esc(q3.messages || q3.text || "")}${q3.status === "FAIL" ? "。受影響的指標不予判讀，也不列入異常發現。" : "。請複核分割結果。"}</div>` : "";
+  /* 各列的 note 統一收成表格下方的註腳。
+     note 不只有示範值（例如 CO、CI 的「心率為使用者輸入」）。
+     「…為示範值」收成「示範值：…」一行，其他說明另成「說明：…」一行，避免使用者輸入的值看起來像示範值。 */
+  const noteItems = [...new Set(all.flatMap(r => String(r.note || "").split("；")).map(t => t.trim()).filter(Boolean))];
+  const demoItems = noteItems.filter(t => /為示範值$/.test(t)).map(t => t.replace(/為示範值$/, "").trim());
+  const otherItems = noteItems.filter(t => !/為示範值$/.test(t));
+  const demoNote = (demoItems.length ? `<p class="small">示範值：${esc(demoItems.join("、"))}</p>` : "")
+                 + (otherItems.length ? `<p class="small">說明：${esc(otherItems.join("；"))}</p>` : "");
+  const banner = m3mock ? '<div class="banner" role="note">樁資料，非真實計算（本病例沒有可用的遮罩，指標來自固定的範例檔）</div>' : "";
+  const g = d.data_provenance?.global_source;
+  const srcNote = m3mock ? "" : (g ? `全域指標（容積、EF、心肌質量）來源：${esc(g)}` : "");
+  return `
+  <section class="sec">
+    ${banner}
+    ${qcBanner}
+    ${tables}
+    ${demoNote}
+    ${srcNote ? `<p class="small">${srcNote}</p>` : ""}
+  </section>`;
+}
+
+/* ---------- AHA 17 節段牛眼圖：用 JS 產生 inline SVG ---------- */
+/* 琥珀單色（深藍色系和背景太像），兩段直線插值。 */
+const BE_COLOR_LO = [0x5a,0x34,0x0c], BE_COLOR_HI = [0xff,0xd8,0x85];   // 0% → ≥60%
+const BE_NA = "#3a4256";
+const BE_ANGLES = {            // 數學角度：0° 在右、逆時針為正
+  1:[60,120], 2:[120,180], 3:[180,240], 4:[240,300], 5:[300,360], 6:[0,60],
+  7:[60,120], 8:[120,180], 9:[180,240], 10:[240,300], 11:[300,360], 12:[0,60],
+  13:[45,135], 14:[135,225], 15:[225,315], 16:[315,405]
+};
+const BE_RINGS = [[1,6,78,108],[7,12,50,78],[13,16,24,50]];             // [起, 迄, 內半徑, 外半徑]
+
+function beFill(pct){
+  const t = Math.min(Math.max(pct / 60, 0), 1);
+  const c = BE_COLOR_LO.map((lo, i) => Math.round(lo + (BE_COLOR_HI[i] - lo) * t));
+  return c;
+}
+const beHex = c => "#" + c.map(v => v.toString(16).padStart(2, "0")).join("");
+
+function bullseyeSVG(rows){
+  const byId = {}; (rows || []).forEach(r => byId[r.segment_id] = r);
+  const C = 120, rad = a => a * Math.PI / 180;
+  const P = (r, a) => [C + r * Math.cos(rad(a)), C - r * Math.sin(rad(a))];   // SVG 的 y 要取負
+  const f = n => n.toFixed(1);
+  let parts = [], labels = [];
+
+  function seg(id, shape, rMid, aMid){
+    const r = byId[id];
+    const has = r && r.status !== "unavailable" && Number.isFinite(Number(r.wall_thickening_pct))
+                && r.wall_thickening_pct !== null;
+    const pct = has ? Number(r.wall_thickening_pct) : null;
+    const rgb = has ? beFill(pct) : null;
+    const fill = has ? beHex(rgb) : BE_NA;
+    const lum = rgb ? 0.299*rgb[0] + 0.587*rgb[1] + 0.114*rgb[2] : 0;
+    const txt = has ? (lum > 128 ? "#0b1426" : "#e6edf8") : "#e6edf8";
+    const name = r?.segment_name_zh || `節段 ${id}`;
+    const tip = `${id} ${name}：${has ? pct.toFixed(1) + "%" : "無法評估"}`;
+    parts.push(`<${shape.tag} ${shape.attrs} fill="${fill}" stroke="#0a1224" stroke-width="2"><title>${esc(tip)}</title></${shape.tag}>`);
+    const [tx, ty] = rMid === 0 ? [C, C] : P(rMid, aMid);
+    labels.push(`<text x="${f(tx)}" y="${f(ty + 4.5)}" text-anchor="middle" font-size="13" font-weight="600" fill="${txt}" pointer-events="none">${has ? Math.round(pct) : "—"}</text>`);
+  }
+
+  for (const [from, to, rIn, rOut] of BE_RINGS){
+    for (let id = from; id <= to; id++){
+      const [a0, a1] = BE_ANGLES[id];
+      const [x0, y0] = P(rOut, a0), [x1, y1] = P(rOut, a1);
+      const [x2, y2] = P(rIn, a1), [x3, y3] = P(rIn, a0);
+      // 外弧由 a0 到 a1（螢幕上逆時針 → sweep=0），內弧走回來（sweep=1）
+      const d = `M${f(x0)} ${f(y0)}A${rOut} ${rOut} 0 0 0 ${f(x1)} ${f(y1)}` +
+                `L${f(x2)} ${f(y2)}A${rIn} ${rIn} 0 0 1 ${f(x3)} ${f(y3)}Z`;
+      seg(id, {tag:"path", attrs:`d="${d}"`}, (rIn + rOut) / 2, (a0 + a1) / 2);
+    }
+  }
+  seg(17, {tag:"circle", attrs:`cx="${C}" cy="${C}" r="24"`}, 0, 0);
+
+  const summary = [...Array(17)].map((_, i) => {
+    const r = byId[i + 1];
+    const v = r && r.wall_thickening_pct !== null && r.status !== "unavailable" ? r.wall_thickening_pct + "%" : "無法評估";
+    return `${i + 1} ${r?.segment_name_zh || ""} ${v}`;
+  }).join("；");
+  const label = `AHA 17 節段牛眼圖，數值為各節段收縮期增厚率（百分比）。上方為前壁，左側為中隔，中心為第 17 節段（心尖頂）。${summary}`;
+  return `<svg width="280" height="280" viewBox="0 0 240 240" role="img" aria-label="${esc(label)}"
+      style="font-family:var(--font-mono);font-variant-numeric:tabular-nums;max-width:100%;height:auto">${parts.join("")}${labels.join("")}</svg>`;
+}
+
+function regionalBlock(d){
+  /* 標題、QC 狀態與來源說明 */
+  const reg = d.regional, qc = reg?.qc;
+  const rows = reg?.rows || reg?.segments || [];     // 實際欄位是 rows；segments 是備用名稱
+  const m3mock = Array.isArray(d.pipeline) && d.pipeline.find(x => x.module === 3)?.status === "stub";
+  let qcText = "", qcNote = "";
+  if (qc){
+    /* 標題旁只放簡短標示，說明另起一行（「QC 失敗 2、警示 3」會被誤會成分析失敗） */
+    const detail = regionalQcText(qc);
+    if (detail){
+      qcText = `<span class="flag" title="${esc(detail)}">節段分配 QC：有提醒</span>`;
+      /* 一句一行，最後一行「上方全域指標不受影響。」 */
+      qcNote = `<p class="small">${detail.split("\n").map(esc).join("<br>")}<br>上方全域指標不受影響。</p>`;
+    } else {
+      qcText = '<span class="muted">節段分配 QC 通過</span>';
+    }
+  }
+  let src = "";
+  if (m3mock) src = "";
+  else if (reg?.is_ground_truth || reg?.segmentation_source === "gt") src = "節段數值來自醫師標註遮罩（GT），非系統預測";
+  else if (reg?.segmentation_source_text) src = `節段數值來源：${esc(reg.segmentation_source_text)}`;
+  /* 後端舊病例沒有 segmentation_source_text，這裡也要能標示 U-Net 預測遮罩。 */
+  else if (reg?.segmentation_source === "pred") src = "節段數值來自 U-Net 預測遮罩（模型輸出，非醫師標註）";
+  else if (reg) src = "節段數值的遮罩來源未標示";
+  /* 分割品質檢查（module3_qc）未通過 → 牛眼圖上方加橫幅（圖只供對照數值，不可判讀） */
+  const qcBlockBanner = reg?.qc_blocked
+    ? `<div class="banner" role="note">分割品質檢查未通過${reg.qc_block_text ? "：" + esc(reg.qc_block_text) : ""}。17 節段只列數值，不判讀（ED／ES 可能顛倒時，增厚率與壁厚都不可信）。</div>` : "";
+  /* 舊病例沒有 thickness_unit="mm"（當時壁厚是體素單位）。樁資料另有自己的橫幅，不重複顯示 */
+  const unitBanner = (reg && !m3mock && reg.thickness_unit !== "mm")
+    ? '<div class="banner" role="note">此病例為舊版計算，壁厚單位不可信（數值是體素單位，不是 mm；增厚率也可能有偏差）。請重新送出一次。</div>' : "";
+  /* 算不出來時照實寫原因，不使用預存資料 */
+  const emptyText = d.regional_note ? esc(regionalNaNote(d)) : "此病例無 17 節段資料。";
+  return `
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">17 節段增厚率（%）</h2>
+      <span class="sec-aside">${qcText}</span>
+    </div>
+    ${qcNote}
+    ${m3mock ? '<div class="banner" role="note">樁資料，非真實計算</div>' : ""}
+    ${qcBlockBanner}${unitBanner}
+    ${rows.length ? `
+    <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center">
+      ${bullseyeSVG(rows)}
+      <div style="display:flex;flex-direction:column;gap:8px;min-width:120px;font-size:var(--fs-small);color:var(--muted)">
+        <div>
+          <div style="width:120px;height:10px;border:1px solid var(--line);
+               background:linear-gradient(to right,#5a340c,#ffd885)"></div>
+          <div class="mono" style="display:flex;justify-content:space-between;width:120px"><span>0</span><span>60+</span></div>
+          <div>增厚率（%）</div>
+        </div>
+        <div>上：前壁<br>左：中隔<br><i style="display:inline-block;width:10px;height:10px;background:#3a4256;margin-right:5px"></i>中心灰：無法評估</div>
+      </div>
+    </div>` : `<p class="small">${emptyText}</p>`}
+    ${src ? `<p class="small">${src}</p>` : ""}
+  </section>`;
+}
+
+/* 疾病分類（研究候選）獨立區塊，放在指標表與牛眼圖之間（左欄「分析狀態」的滑鼠提示在觸控螢幕與投影時看不到）。
+   需審閱原因（classification.review_reasons，由 integration._convert_prediction 照抄 predict_case 的結果）的白話說明，
+   只寫讀過原始 repo 程式確認的代碼：src\disease_classification\disease_inference.py 內嵌的 mri_research.inference——
+   decide_scores()（前四個）與 predict_case()（NO_COMPATIBLE_AVAILABLE_PROFILE）。門檻數值在模型的決策政策裡，
+   這裡不寫數字；其他代碼照原文顯示。skipped／failed 不印 pipeline 的 note（可能含錯誤訊息或路徑）。 */
+/* 研究分數的說明。目前的模型是隨機森林（manifest.json：kind "rf"、calibration_status "uncalibrated"）；
+   原始訓練程式 src\disease_classification\disease_inference.py 第 841 行 RandomForestClassifier(n_estimators=300)，
+   第 585 行用 predict_proba，所以研究分數＝300 棵決策樹各自給分的平均。沒有校正，不是患病機率。
+   manifest.json 沒有記錄樹的數量（300 是從訓練程式讀到的），換成其他模型時要重新確認這個數字。
+   畫面上的說明句用醫師看得懂的寫法，不提決策樹；RF_N_TREES 與上面的出處保留，給之後換模型時核對。 */
+const RF_N_TREES = 300;
+const RESEARCH_SCORE_NOTE = "研究分數不代表患病機率。分數越高，表示模型越傾向判斷為該疾病。";
+/* 目前的模型下，下面 4 個需審閱原因每一例都一樣，不是這一例特有的：
+   - DECISION_POLICY_NOT_VALIDATED：原始訓練程式只在合成示範資料時才標成已驗證，真實資料一律未驗證；
+   - LOW_TOP_SCORE、CANDIDATES_CLOSE：決策政策把門檻設成 1（manifest.json：min_top_score 1、min_margin 1），分數不可能達到；
+   - QC_WARNING_REQUIRES_REVIEW：原始程式對 ACDC 病例把品質狀態寫死成 warn（心室覆蓋範圍沒有讀片者確認、檔頭沒有長度單位）。
+   這 4 個畫面不顯示；只有出現其他代碼（例如 NO_COMPATIBLE_AVAILABLE_PROFILE）時才顯示那些代碼。
+   注意：以後換成門檻經過驗證的模型時，LOW_TOP_SCORE、CANDIDATES_CLOSE 會變成這一例特有的原因，要再加回來。
+   只改顯示；report.json 的 review_reasons 原始代碼不動。 */
+const ALWAYS_PRESENT_REASONS = ["DECISION_POLICY_NOT_VALIDATED", "LOW_TOP_SCORE", "CANDIDATES_CLOSE", "QC_WARNING_REQUIRES_REVIEW"];
+function shownReviewReasons(reasons){
+  const list = Array.isArray(reasons) ? reasons : [];     // 舊病例沒有這個欄位就不顯示
+  return list.filter(c => !ALWAYS_PRESENT_REASONS.includes(c));
+}
+/* 第一名與第二名的研究分數差距。用畫面上顯示的 3 位小數相減（和橫條上的數字一致）；
+   只列數字，不判斷大或小（沒有驗證過的門檻）。少於 2 個分數時不顯示。 */
+function scoreGapText(sc){
+  const milli = Object.values(sc || {}).map(Number).filter(Number.isFinite)
+    .map(v => Math.round(Number(v.toFixed(3)) * 1000)).sort((a, b) => b - a);
+  if (milli.length < 2) return "";
+  return `第一名與第二名的研究分數相差 ${((milli[0] - milli[1]) / 1000).toFixed(3)}。`;
+}
+const REVIEW_REASON_TEXT = {
+  DECISION_POLICY_NOT_VALIDATED:   "分類門檻尚未用獨立資料驗證",          // 只寫原因（「需人工審閱」已在區塊右上角）
+  LOW_TOP_SCORE:                   "第一候選的研究分數低於模型設定的門檻",
+  CANDIDATES_CLOSE:                "第一、第二候選的研究分數差距小於模型設定的門檻",
+  QC_WARNING_REQUIRES_REVIEW:      "分類用的資料有品質警示",
+  NO_COMPATIBLE_AVAILABLE_PROFILE: "沒有可用的特徵組合（資料不足）",
+};
+function classificationBlock(d){
+  const m2 = Array.isArray(d.pipeline) ? d.pipeline.find(x => x.module === 2) : null;
+  const cl = d.classification;
+  let body;
+  if (m2?.status === "research" && cl){
+    const zhMap = {};
+    (cl.candidate_ranking || []).forEach((c, i) => zhMap[c] = (cl.candidate_ranking_zh || [])[i] || c);
+    const rank = (cl.candidate_ranking_zh || []).join(" > ");
+    const sc = cl.research_scores || {};
+    /* 研究分數橫條：寬度＝分數×100%，顏色用 --accent（不用紅綠等帶臨床意義的顏色），數字取小數 3 位 */
+    const bars = Object.keys(sc).filter(k => Number.isFinite(Number(sc[k])))
+      .sort((a, b) => Number(sc[b]) - Number(sc[a]))
+      .map(k => {
+        const v = Number(sc[k]), w = Math.max(0, Math.min(1, v)) * 100;
+        return `<span>${esc(zhMap[k] || k)}</span>`
+          + `<span style="display:block;height:8px;background:var(--control);border:1px solid var(--line)">`
+          + `<span style="display:block;height:100%;width:${w.toFixed(1)}%;background:var(--accent)"></span></span>`
+          + `<span class="mono">${esc(v.toFixed(3))}</span>`;
+      }).join("");
+    const reasons = shownReviewReasons(cl.review_reasons).map(c => REVIEW_REASON_TEXT[c] || String(c));
+    const gap = scoreGapText(sc);
+    /* 分數說明放在研究分數標題下（標題不加括號；右上角已有「需人工審閱 · 不是診斷」框）。
+       橫條樣式見 .cls-bars、差距那一行見 .score-gap；需審閱原因只列這一例特有的，一個原因一行；不顯示模型說明。 */
+    body = `
+      <p style="margin:0 0 4px">第一候選：<b>${esc(cl.top_candidate_zh || cl.top_candidate || "—")}</b></p>
+      ${rank ? `<p class="small" style="margin:0 0 6px">候選排序：${esc(rank)}</p>` : ""}
+      ${bars ? `<h3 class="sec-title" style="margin-top:6px">研究分數</h3>
+      <p class="small">${esc(RESEARCH_SCORE_NOTE)}</p>
+      <div class="cls-bars">${bars}</div>
+      ${gap ? `<p class="score-gap">${esc(gap)}</p>` : ""}` : ""}
+      ${reasons.length ? `<p class="small">需審閱原因：${reasons.map(esc).join("<br>")}</p>` : ""}`;
+  } else if (m2?.status === "skipped" || m2?.status === "failed"){
+    body = '<p class="small">未產生研究候選（原因見左欄分析狀態）。</p>';
+  } else {
+    body = '<p class="small">此病例沒有疾病分類資料。</p>';
+  }
+  return `
+  <section class="sec">
+    <div class="sec-head">
+      <h2 class="sec-title">疾病分類（研究候選）</h2>
+      <span class="research-tag">需人工審閱 · 不是診斷</span>
+    </div>
+    ${body}
+  </section>`;
+}
+
+/* 診斷建議（模組五）。資料來自 GET /report 的 module5（= 病例資料夾的 module5_output.json）。
+   status＝done 時顯示內容、引用與模型，並固定加註「草稿，非診斷」；其他狀態只顯示原因。舊病例沒有這個檔案時為 null。
+   區塊標題是「診斷建議」（不寫模組編號）。 */
+const M5_DISCLAIMER = "由大型語言模型依指引產生之草稿，非診斷，請醫師複核";
+function module5Block(d){
+  const m = d.module5;
+  let body;
+  if (!m){
+    body = '<p class="small">此病例沒有模組五的紀錄（舊病例）。</p>';
+  } else if (m.status === "done"){
+    const cites = Array.isArray(m.citations) && m.citations.length
+      ? `<ul class="status-list">${m.citations.map(c => `<li><span class="small">${esc(typeof c === "string" ? c : JSON.stringify(c))}</span></li>`).join("")}</ul>`
+      : '<p class="small">沒有引用資料。</p>';
+    body = `
+      <p class="flag" style="margin:0 0 6px">${esc(M5_DISCLAIMER)}</p>
+      <div style="white-space:pre-wrap">${esc(m.text || "")}</div>
+      <h3 class="sec-title" style="margin-top:10px">引用</h3>${cites}
+      <p class="small">模型：${show(m.model)}</p>`;
+  } else {
+    body = `<p class="small">${m.status === "failed" ? "執行失敗：" : ""}${show(module5Note(m.note))}</p>`;
+  }
+  return `
+  <section class="sec">
+    <h2 class="sec-title">診斷建議</h2>
+    ${body}
+  </section>`;
+}
+
+function reviewBlock(d){
+  /* 這個核取方塊只是前端的「流程提示」：勾選後才啟用報告按鈕。
+     它不是正式簽核，不會送到後端，也沒有任何法律或臨床效力。 */
+  const files = d.report_files || {};
+  return `
+  <section class="sec" style="margin-top:auto">
+    <h2 class="sec-title">審閱與報告</h2>
+    <label style="display:flex;gap:8px;align-items:center;min-height:var(--touch);cursor:pointer">
+      <input type="checkbox" id="reviewed" style="margin-top:3px">
+      <span>我已檢視分割結果與各項指標</span>
+    </label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn primary" id="btnReport" disabled>檢視完整報告</button>
+      <button type="button" class="btn" id="btnPdf" disabled>下載 PDF</button>
+    </div>
+    <p class="small">此核取方塊僅為流程提示，不是正式簽核。</p>
+  </section>`;
+}
+
+function render(d, sl){
+  document.getElementById("root").innerHTML = `
+    <aside class="side left" aria-label="病例資訊">
+      ${patientBlock(d)}${examBlock(sl)}${statusBlock(d)}
+    </aside>
+    ${centerBlock(sl)}
+    <aside class="side right" aria-label="指標與報告">
+      ${metricsBlock(d)}${classificationBlock(d)}${regionalBlock(d)}${module5Block(d)}${reviewBlock(d)}
+    </aside>`;
+
+  const files = d.report_files || {};
+  const chk = document.getElementById("reviewed");
+  const bR = document.getElementById("btnReport"), bP = document.getElementById("btnPdf");
+  const sync = () => {
+    bR.disabled = !(chk.checked && files.html);
+    bP.disabled = !(chk.checked && files.pdf);
+  };
+  chk.addEventListener("change", sync);
+  bR.addEventListener("click", () => window.open(files.html, "_blank", "noopener"));
+  bP.addEventListener("click", () => {
+    const a = document.createElement("a");
+    a.href = files.pdf; a.download = `${d.case_id}_report.pdf`;
+    document.body.appendChild(a); a.click(); a.remove();
+  });
+  sync();
+  initViewer(d, sl);
+}
+</script>
+</body>
+</html>

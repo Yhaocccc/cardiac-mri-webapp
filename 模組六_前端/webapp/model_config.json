@@ -1,0 +1,9 @@
+{
+  "_說明": "疾病分類模型的位置與可信雜湊。路徑相對於 webapp 資料夾。改用其他模型時只要改這個檔案，不用改程式。",
+  "model_dir": "../../模組二_疾病分類/重現模型_20261112/training/model",
+  "model_sha256": "39fd7a568ec55e621fad16955891852a5d2dfcaa5c07558b74cdca9907b13c99",
+  "origin": "reproduced",
+  "original": false,
+  "date": "2026-11-12",
+  "source_text": "依原始訓練程式（seed 42）於本機重現之研究用模型（2026-11-12）；尚未與原始模型比對"
+}
